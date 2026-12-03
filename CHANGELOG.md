@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/mileszim/seekrit/compare/proxy-v0.16.2...proxy-v0.17.0) (2026-12-03)
+
+
+### Features
+
+* **resolve:** support generation-aware live reads and caches ([#692](https://github.com/mileszim/seekrit/issues/692)) ([9d75f3d](https://github.com/mileszim/seekrit/commit/9d75f3d1c13e89734c2fdb78d19b3607061044c6))
+
 ## [0.16.2](https://github.com/mileszim/seekrit/compare/proxy-v0.16.1...proxy-v0.16.2) (2026-11-17)
 
 
