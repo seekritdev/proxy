@@ -1074,7 +1074,7 @@ mod tests {
         let lkg = dir.lkg();
         // Well-formed envelope, but a body this token cannot decrypt.
         lkg.cache
-            .write(&lkg.key, "{\"not\":\"a resolve response\"}")
+            .write(&lkg.key, r#"{"scope":{"appSlug":"app","envSlug":"dev"},"layers":[{"source":"app","environmentId":"env","slug":"dev","wrappedDek":"wd1.invalid","secrets":[]}]}"#)
             .unwrap();
 
         let err = ResolveFailure::Unavailable("timeout".into());

@@ -32,6 +32,9 @@ pub struct Layer {
     pub slug: String,
     #[serde(default)]
     pub group_slug: Option<String>,
+    /// A native reader can open only the legacy DEK, including replies predating the label.
+    #[serde(default, rename = "keyGeneration")]
+    _generation: SupportedGeneration,
     pub wrapped_dek: String,
     pub secrets: Vec<SecretBlob>,
 }
@@ -40,4 +43,11 @@ pub struct Layer {
 pub struct SecretBlob {
     pub name: String,
     pub ciphertext: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+enum SupportedGeneration {
+    #[default]
+    #[serde(rename = "legacy")]
+    Legacy,
 }

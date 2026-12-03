@@ -46,9 +46,10 @@
 //! ```
 //!
 //! `body` is a string, not nested JSON, so the response round-trips byte-exact.
-//! The format is shared with the Node CLI (`apps/cli/src/cache.ts`) — the two
-//! read each other's entries, and both pin the key derivation to the same test
-//! vector. Changing either half means bumping `version`.
+//! A v1 resolve may also carry a `snapshotKey` covering the request and ordered
+//! physical generations. The Node CLI shares this format for legacy layers.
+//! It replaces the same file with v2 when a layer needs a hybrid grant. Native
+//! clients reject v2 until they support those grants.
 
 use std::fs;
 use std::io::Write;
@@ -87,6 +88,9 @@ struct Envelope {
     /// can never be served to a different credential, even if a file is copied
     /// into place by hand.
     token_fingerprint: String,
+    /// Request and ordered physical generations. Absent on older v1 entries and policy bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_key: Option<String>,
     /// The `/v1/resolve` response body, verbatim.
     body: String,
 }
@@ -159,6 +163,7 @@ impl std::error::Error for CacheError {}
 pub struct CacheKey {
     key: String,
     token_fingerprint: String,
+    resolve: bool,
 }
 
 impl CacheKey {
@@ -190,6 +195,7 @@ impl CacheKey {
         CacheKey {
             key: hex(&hasher.finalize()),
             token_fingerprint: token_fingerprint(token),
+            resolve: true,
         }
     }
 
@@ -214,7 +220,48 @@ impl CacheKey {
         CacheKey {
             key: hex(&hasher.finalize()),
             token_fingerprint: token_fingerprint(token),
+            resolve: false,
         }
+    }
+
+    // Native runtimes currently request legacy grants. Reject a mismatched body even in
+    // a v1 envelope and leave unrelated signed policy bundles opaque.
+    fn snapshot_key(&self, body: &str) -> Result<Option<String>, String> {
+        if !self.resolve {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Layer {
+            environment_id: String,
+            wrapped_dek: String,
+            #[serde(default = "legacy")]
+            key_generation: String,
+        }
+        fn legacy() -> String {
+            "legacy".into()
+        }
+        #[derive(Deserialize)]
+        struct Response {
+            layers: Vec<Layer>,
+        }
+        let response: Response = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        let mut vector = Vec::with_capacity(response.layers.len());
+        for layer in response.layers {
+            if layer.key_generation != "legacy"
+                || layer.environment_id.is_empty()
+                || !layer.wrapped_dek.starts_with("wd1.")
+            {
+                return Err("this cache reader requires legacy grants".into());
+            }
+            vector.push((layer.environment_id, layer.key_generation));
+        }
+        let encoded = serde_json::to_string(&vector).map_err(|e| e.to_string())?;
+        let digest = Sha256::digest(format!(
+            "seekrit-resolve-snapshot-v1\n{}\n{encoded}",
+            self.key
+        ));
+        Ok(Some(hex(&digest)))
     }
 
     /// The hex digest that names the file (without the `.json` suffix).
@@ -307,6 +354,15 @@ impl Cache {
             return Lookup::Unusable("cache entry belongs to a different token".to_string());
         }
 
+        match key.snapshot_key(&envelope.body) {
+            Ok(actual) if envelope.snapshot_key.is_some() && envelope.snapshot_key != actual => {
+                return Lookup::Unusable(
+                    "cached layer generations differ from the recorded snapshot".into(),
+                );
+            }
+            Err(e) => return Lookup::Unusable(e),
+            _ => {}
+        }
         // Usable strictly *under* the limit, so a max-age of zero means "never
         // serve from cache" rather than "serve anything written this second".
         let age = age_of(envelope.fetched_at);
@@ -330,6 +386,7 @@ impl Cache {
             version: FORMAT_VERSION,
             fetched_at: now_secs(),
             token_fingerprint: key.token_fingerprint.clone(),
+            snapshot_key: key.snapshot_key(body).map_err(CacheError::Serialize)?,
             body: body.to_string(),
         };
         let encoded =
@@ -632,12 +689,46 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_key_matches_the_cli_and_v1_cannot_hide_a_fresh_grant() {
+        let dir = TempDir::new("generations");
+        let cache = Cache::new(dir.0.clone(), DEFAULT_MAX_AGE);
+        let key = CacheKey::new(
+            "https://api.seekrit.dev",
+            "skt_vector",
+            Some("pr-42"),
+            &[("shared".into(), "staging".into())],
+        );
+        let body = r#"{"layers":[{"environmentId":"env_group","wrappedDek":"wd1.test"},{"environmentId":"env_app","wrappedDek":"wd1.test","keyGeneration":"legacy"}]}"#;
+        cache.write(&key, body).unwrap();
+        let path = cache.path(&key);
+        let mut envelope: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            envelope.snapshot_key.as_deref(),
+            Some("4d4b38780333da9b57d11db0e81c2fbf89c33fac9d8bff99778db94cdb13833c")
+        );
+        envelope.body = body.replace("env_group", "env_other");
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(matches!(cache.read(&key), Lookup::Unusable(_)));
+        envelope.snapshot_key = None;
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(matches!(cache.read(&key), Lookup::Hit(_)));
+        for invalid in [
+            body.replace("wd1.", "wd2."),
+            body.replace("legacy", "d5247a43-ba95-436d-972c-3d9f4f209232"),
+        ] {
+            envelope.body = invalid;
+            fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+            assert!(matches!(cache.read(&key), Lookup::Unusable(_)));
+        }
+    }
+
+    #[test]
     fn expired_entries_are_not_served() {
         let dir = TempDir::new("expiry");
         let k = key("skt_test");
         // Write with a generous max-age, then read with a strict one.
         Cache::new(dir.0.clone(), DEFAULT_MAX_AGE)
-            .write(&k, "{}")
+            .write(&k, r#"{"layers":[]}"#)
             .unwrap();
         let strict = Cache::new(dir.0.clone(), Duration::from_secs(0));
         // Backdate the entry so it is unambiguously older than zero seconds.
@@ -653,7 +744,7 @@ mod tests {
         let dir = TempDir::new("fingerprint");
         let cache = Cache::new(dir.0.clone(), DEFAULT_MAX_AGE);
         let mine = key("skt_mine");
-        cache.write(&mine, "{}").unwrap();
+        cache.write(&mine, r#"{"layers":[]}"#).unwrap();
 
         // Rename the file to another token's key: the fingerprint inside still
         // says who it belongs to, so it is refused rather than served.
@@ -691,7 +782,7 @@ mod tests {
         let dir = TempDir::new("atomic");
         let cache = Cache::new(dir.0.clone(), DEFAULT_MAX_AGE);
         let k = key("skt_test");
-        cache.write(&k, "{}").unwrap();
+        cache.write(&k, r#"{"layers":[]}"#).unwrap();
         cache.write(&k, r#"{"layers":[]}"#).unwrap();
 
         let names: Vec<String> = fs::read_dir(&dir.0)
@@ -712,7 +803,7 @@ mod tests {
         let nested = dir.0.join("nested");
         let cache = Cache::new(nested.clone(), DEFAULT_MAX_AGE);
         let k = key("skt_test");
-        cache.write(&k, "{}").unwrap();
+        cache.write(&k, r#"{"layers":[]}"#).unwrap();
 
         let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
         let file_mode = fs::metadata(cache.path(&k)).unwrap().permissions().mode() & 0o777;
@@ -732,8 +823,8 @@ mod tests {
         let long = Cache::new(dir.0.clone(), DEFAULT_MAX_AGE);
         let old = key("skt_old");
         let fresh = key("skt_fresh");
-        long.write(&old, "{}").unwrap();
-        long.write(&fresh, "{}").unwrap();
+        long.write(&old, r#"{"layers":[]}"#).unwrap();
+        long.write(&fresh, r#"{"layers":[]}"#).unwrap();
         // A file this crate did not write must survive pruning untouched.
         let stranger = dir.0.join("notes.txt");
         fs::write(&stranger, "keep me").unwrap();
@@ -752,7 +843,7 @@ mod tests {
         let dir = TempDir::new("invalidate");
         let cache = Cache::new(dir.0.clone(), DEFAULT_MAX_AGE);
         let k = key("skt_test");
-        cache.write(&k, "{}").unwrap();
+        cache.write(&k, r#"{"layers":[]}"#).unwrap();
         cache.invalidate(&k);
         assert!(matches!(cache.read(&k), Lookup::Missing));
         // Invalidating something already gone is not an error.
