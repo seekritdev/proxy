@@ -31,7 +31,7 @@
 //! retry on a fast backoff while degraded, so a recovered network is picked up
 //! in seconds rather than at the next scheduled refresh.
 //!
-//! # On-disk format (v1)
+//! # On-disk format
 //!
 //! One JSON file per `(api url, token, branch, group overrides)` tuple, named
 //! `<key>.json` where `<key>` is the hex SHA-256 of that tuple:
@@ -48,8 +48,11 @@
 //! `body` is a string, not nested JSON, so the response round-trips byte-exact.
 //! A v1 resolve may also carry a `snapshotKey` covering the request and ordered
 //! physical generations. The Node CLI shares this format for legacy layers.
-//! It replaces the same file with v2 when a layer needs a hybrid grant. Native
-//! clients reject v2 until they support those grants.
+//! ML-KEM-1024 readers also share v3 with the Node CLI. Its required snapshot
+//! key binds each ordered layer's generation, recipient and wrapped DEK.
+
+pub mod grant;
+use grant::{Grant, GrantMetadata};
 
 use std::fs;
 use std::io::Write;
@@ -59,9 +62,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The on-disk format version. Bump on any incompatible change; entries written
-/// by another version are ignored (treated as a miss), never misread.
+/// The original on-disk format for legacy layers and signed policy bundles.
 pub const FORMAT_VERSION: u32 = 1;
+const ML_KEM_VERSION: u32 = 3;
 
 /// Domain separator for the cache key. Included so the digest can never collide
 /// with another SHA-256 the project computes over similar inputs.
@@ -163,7 +166,20 @@ impl std::error::Error for CacheError {}
 pub struct CacheKey {
     key: String,
     token_fingerprint: String,
-    resolve: bool,
+    content: Content,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Policy,
+    LegacyResolve,
+    MlKem1024Resolve,
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    version: u32,
+    key: Option<String>,
 }
 
 impl CacheKey {
@@ -195,7 +211,7 @@ impl CacheKey {
         CacheKey {
             key: hex(&hasher.finalize()),
             token_fingerprint: token_fingerprint(token),
-            resolve: true,
+            content: Content::LegacyResolve,
         }
     }
 
@@ -220,48 +236,88 @@ impl CacheKey {
         CacheKey {
             key: hex(&hasher.finalize()),
             token_fingerprint: token_fingerprint(token),
-            resolve: false,
+            content: Content::Policy,
         }
     }
 
-    // Native runtimes currently request legacy grants. Reject a mismatched body even in
-    // a v1 envelope and leave unrelated signed policy bundles opaque.
-    fn snapshot_key(&self, body: &str) -> Result<Option<String>, String> {
-        if !self.resolve {
-            return Ok(None);
+    /// Accept v3 resolve snapshots when this client advertised ML-KEM-1024.
+    /// The request still names the same file across an environment cutover.
+    pub fn with_ml_kem_1024(mut self) -> Self {
+        if self.content == Content::LegacyResolve {
+            self.content = Content::MlKem1024Resolve;
+        }
+        self
+    }
+
+    fn snapshot(&self, body: &str) -> Result<Snapshot, String> {
+        if self.content == Content::Policy {
+            return Ok(Snapshot {
+                version: FORMAT_VERSION,
+                key: None,
+            });
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Layer {
             environment_id: String,
             wrapped_dek: String,
-            #[serde(default = "legacy")]
-            key_generation: String,
-        }
-        fn legacy() -> String {
-            "legacy".into()
+            // Keep Serde's flatten buffer below from materializing every secret just
+            // to identify a snapshot. Only grant fields participate in the digest.
+            #[serde(default, rename = "secrets")]
+            _secrets: serde::de::IgnoredAny,
+            #[serde(flatten)]
+            metadata: GrantMetadata,
         }
         #[derive(Deserialize)]
         struct Response {
             layers: Vec<Layer>,
         }
         let response: Response = serde_json::from_str(body).map_err(|e| e.to_string())?;
-        let mut vector = Vec::with_capacity(response.layers.len());
-        for layer in response.layers {
-            if layer.key_generation != "legacy"
-                || layer.environment_id.is_empty()
-                || !layer.wrapped_dek.starts_with("wd1.")
-            {
-                return Err("this cache reader requires legacy grants".into());
+        let mut version = FORMAT_VERSION;
+        for layer in &response.layers {
+            if layer.environment_id.is_empty() {
+                return Err("missing cached environment id".into());
             }
-            vector.push((layer.environment_id, layer.key_generation));
+            if let Grant::MlKem1024 { .. } = layer.metadata.parse_envelope(&layer.wrapped_dek)? {
+                if self.content != Content::MlKem1024Resolve {
+                    return Err("this cache reader requires legacy grants".into());
+                }
+                version = ML_KEM_VERSION;
+            }
         }
-        let encoded = serde_json::to_string(&vector).map_err(|e| e.to_string())?;
+        let encoded = if version == ML_KEM_VERSION {
+            let bindings: Vec<_> = response
+                .layers
+                .iter()
+                .map(|layer| {
+                    let recipient = layer.metadata.recipient.as_ref();
+                    (
+                        &layer.environment_id,
+                        &layer.metadata.key_generation,
+                        recipient.map(|r| &r.principal_type),
+                        recipient.map(|r| &r.principal_id),
+                        &layer.wrapped_dek,
+                    )
+                })
+                .collect();
+            serde_json::to_string(&bindings)
+        } else {
+            let generations: Vec<_> = response
+                .layers
+                .iter()
+                .map(|l| (&l.environment_id, &l.metadata.key_generation))
+                .collect();
+            serde_json::to_string(&generations)
+        }
+        .map_err(|e| e.to_string())?;
         let digest = Sha256::digest(format!(
-            "seekrit-resolve-snapshot-v1\n{}\n{encoded}",
+            "seekrit-resolve-snapshot-v{version}\n{}\n{encoded}",
             self.key
         ));
-        Ok(Some(hex(&digest)))
+        Ok(Snapshot {
+            version,
+            key: Some(hex(&digest)),
+        })
     }
 
     /// The hex digest that names the file (without the `.json` suffix).
@@ -331,40 +387,10 @@ impl Cache {
     /// Look up `key`. Never errors — an unreadable or corrupt cache is a miss
     /// with a reason, because a broken cache must not break a working boot.
     pub fn read(&self, key: &CacheKey) -> Lookup {
-        let path = self.path(key);
-        let raw = match fs::read_to_string(&path) {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Lookup::Missing,
-            Err(e) => return Lookup::Unusable(format!("could not read {}: {e}", path.display())),
+        let envelope = match self.load(key) {
+            Ok((envelope, _)) => envelope,
+            Err(miss) => return miss,
         };
-
-        let envelope: Envelope = match serde_json::from_str(&raw) {
-            Ok(e) => e,
-            Err(e) => return Lookup::Unusable(format!("corrupt cache entry: {e}")),
-        };
-        if envelope.version != FORMAT_VERSION {
-            return Lookup::Unusable(format!(
-                "cache entry is format v{}, this build reads v{FORMAT_VERSION}",
-                envelope.version
-            ));
-        }
-        // Defense in depth: the token is already folded into the file name, so
-        // a mismatch means the file was moved or hand-edited.
-        if envelope.token_fingerprint != key.token_fingerprint {
-            return Lookup::Unusable("cache entry belongs to a different token".to_string());
-        }
-
-        match key.snapshot_key(&envelope.body) {
-            Ok(actual) if envelope.snapshot_key.is_some() && envelope.snapshot_key != actual => {
-                return Lookup::Unusable(
-                    "cached layer generations differ from the recorded snapshot".into(),
-                );
-            }
-            Err(e) => return Lookup::Unusable(e),
-            _ => {}
-        }
-        // Usable strictly *under* the limit, so a max-age of zero means "never
-        // serve from cache" rather than "serve anything written this second".
         let age = age_of(envelope.fetched_at);
         if age >= self.max_age {
             return Lookup::Expired { age };
@@ -375,6 +401,59 @@ impl Cache {
         })
     }
 
+    // Observation and fallback check the same envelope. Only fallback applies this run's TTL.
+    fn load(&self, key: &CacheKey) -> Result<(Envelope, Snapshot), Lookup> {
+        let path = self.path(key);
+        let raw = match fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Lookup::Missing),
+            Err(e) => {
+                return Err(Lookup::Unusable(format!(
+                    "could not read {}: {e}",
+                    path.display()
+                )))
+            }
+        };
+
+        let envelope: Envelope = serde_json::from_str(&raw)
+            .map_err(|e| Lookup::Unusable(format!("corrupt cache entry: {e}")))?;
+        if envelope.version != FORMAT_VERSION
+            && !(key.content == Content::MlKem1024Resolve && envelope.version == ML_KEM_VERSION)
+        {
+            return Err(Lookup::Unusable(format!(
+                "unsupported cache format v{}",
+                envelope.version
+            )));
+        }
+        // Defense in depth: the token is already folded into the file name, so
+        // a mismatch means the file was moved or hand-edited.
+        if envelope.token_fingerprint != key.token_fingerprint {
+            return Err(Lookup::Unusable(
+                "cache entry belongs to a different token".into(),
+            ));
+        }
+        let snapshot = key.snapshot(&envelope.body).map_err(Lookup::Unusable)?;
+        if envelope.version != snapshot.version
+            || ((envelope.version != FORMAT_VERSION || envelope.snapshot_key.is_some())
+                && envelope.snapshot_key != snapshot.key)
+        {
+            return Err(Lookup::Unusable(
+                "cached grants differ from the recorded snapshot".into(),
+            ));
+        }
+        Ok((envelope, snapshot))
+    }
+
+    /// Drop a superseded resolve snapshot as soon as the live API identifies its replacement,
+    /// even when the new grant cannot be opened. Keep a good copy of the same snapshot.
+    pub fn observe(&self, key: &CacheKey, live_body: &str) {
+        match self.load(key) {
+            Err(Lookup::Missing) => (),
+            Ok((_, current)) if key.snapshot(live_body).is_ok_and(|live| live == current) => (),
+            _ => self.invalidate(key),
+        }
+    }
+
     /// Record a freshly-fetched response body.
     ///
     /// Written to a temporary file and renamed, so a concurrent reader sees
@@ -382,11 +461,12 @@ impl Cache {
     pub fn write(&self, key: &CacheKey, body: &str) -> Result<(), CacheError> {
         create_dir_private(&self.dir)?;
 
+        let snapshot = key.snapshot(body).map_err(CacheError::Serialize)?;
         let envelope = Envelope {
-            version: FORMAT_VERSION,
+            version: snapshot.version,
             fetched_at: now_secs(),
             token_fingerprint: key.token_fingerprint.clone(),
-            snapshot_key: key.snapshot_key(body).map_err(CacheError::Serialize)?,
+            snapshot_key: snapshot.key,
             body: body.to_string(),
         };
         let encoded =

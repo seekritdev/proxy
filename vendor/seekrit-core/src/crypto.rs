@@ -189,8 +189,15 @@ impl TokenKey {
         if key_b64.is_empty() {
             return Err(CoreError::MalformedToken("empty key segment".into()));
         }
-        let der = b64::decode(key_b64)
-            .map_err(|e| CoreError::MalformedToken(format!("key is not base64url: {e}")))?;
+        Self::from_pkcs8_base64(key_b64)
+    }
+
+    /// Recover the P-256 part shared by the v2 and upgraded local bundles.
+    pub fn from_pkcs8_base64(key_b64: &str) -> CoreResult<TokenKey> {
+        let der = Zeroizing::new(
+            b64::decode(key_b64)
+                .map_err(|e| CoreError::MalformedToken(format!("key is not base64url: {e}")))?,
+        );
         let secret = SecretKey::from_pkcs8_der(&der)
             .map_err(|_| CoreError::MalformedToken("private key is corrupted".into()))?;
         Ok(TokenKey { secret })
