@@ -63,7 +63,7 @@ use crate::telemetry::PLANE_FORWARD;
 use crate::tickets::{ticket_from_headers, TICKET_HEADER};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type Body = BoxBody<Bytes, BoxError>;
+pub(crate) type Body = BoxBody<Bytes, BoxError>;
 
 /// Shared state for the forward listener. Cheap to clone.
 #[derive(Clone)]
@@ -331,7 +331,7 @@ pub async fn serve<F: std::future::Future<Output = ()>>(
 /// First-hop dispatch: CONNECT (HTTPS) vs. absolute-form (HTTP).
 async fn outer(req: Request<Incoming>, state: ForwardState) -> Result<Response<Body>, Infallible> {
     if req.method() == Method::CONNECT {
-        Ok(handle_connect(req, state))
+        Ok(handle_connect(req, state, None))
     } else {
         Ok(handle_absolute_http(req, state).await)
     }
@@ -339,7 +339,11 @@ async fn outer(req: Request<Incoming>, state: ForwardState) -> Result<Response<B
 
 /// Handle `CONNECT host:port`: establish the tunnel, then either MITM (ruled
 /// host), blind-tunnel (unmatched + tunnel policy), or refuse (deny policy).
-fn handle_connect(req: Request<Incoming>, state: ForwardState) -> Response<Body> {
+pub(crate) fn handle_connect(
+    req: Request<Incoming>,
+    state: ForwardState,
+    hosted: Option<crate::hosted::Tunnel>,
+) -> Response<Body> {
     let Some(authority) = req.uri().authority().cloned() else {
         return text(StatusCode::BAD_REQUEST, "CONNECT requires an authority");
     };
@@ -379,7 +383,7 @@ fn handle_connect(req: Request<Incoming>, state: ForwardState) -> Response<Body>
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    if let Err(e) = mitm_serve(upgraded, host_c, port, st).await {
+                    if let Err(e) = mitm_serve(upgraded, host_c, port, st, hosted).await {
                         debug!("mitm connection ended: {e}");
                     }
                 }
@@ -421,21 +425,58 @@ async fn mitm_serve(
     host: String,
     port: u16,
     state: ForwardState,
+    hosted: Option<crate::hosted::Tunnel>,
 ) -> Result<(), BoxError> {
     let server_config = state.ca.server_config(&host)?;
     let acceptor = TlsAcceptor::from(server_config);
-    let tls = acceptor.accept(TokioIo::new(upgraded)).await?;
+    enum RequestState {
+        Local(ForwardState),
+        Hosted(Arc<crate::hosted::Session>),
+    }
+    let source = match &hosted {
+        Some(tunnel) => RequestState::Hosted(tunnel.session.clone()),
+        None => RequestState::Local(state),
+    };
+    let serve = async {
+        let tls = acceptor.accept(TokioIo::new(upgraded)).await?;
 
-    let host = Arc::new(host);
-    let svc = service_fn(move |req| {
-        let st = state.clone();
-        let host = host.clone();
-        async move { Ok::<_, Infallible>(mitm_forward(req, host, port, st).await) }
-    });
-    http1::Builder::new()
-        .serve_connection(TokioIo::new(tls), svc)
-        .await?;
-    Ok(())
+        let host = Arc::new(host);
+        let svc = service_fn(|req| {
+            let host = host.clone();
+            let source = &source;
+            async move {
+                let state = match source {
+                    RequestState::Local(state) => state.clone(),
+                    RequestState::Hosted(session) => match session.authorized_state().await {
+                        Ok(current) => current,
+                        Err(status) => {
+                            return Ok::<_, Infallible>(text(
+                                status,
+                                "hosted session authorization failed",
+                            ))
+                        }
+                    },
+                };
+                Ok(mitm_forward(
+                    req,
+                    host,
+                    port,
+                    state,
+                    matches!(source, RequestState::Hosted(_)),
+                )
+                .await)
+            }
+        });
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(tls), svc)
+            .await?;
+        Ok::<_, BoxError>(())
+    };
+    if let Some(tunnel) = hosted {
+        tokio::select! { biased; () = tunnel.session.closed() => Ok(()), result = serve => result }
+    } else {
+        serve.await
+    }
 }
 
 /// Splice an unmatched CONNECT tunnel straight to its destination, untouched.
@@ -465,6 +506,7 @@ async fn mitm_forward(
     host: Arc<String>,
     port: u16,
     state: ForwardState,
+    hosted: bool,
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let pq = parts
@@ -510,6 +552,7 @@ async fn mitm_forward(
         body_bytes,
         Some(&gate),
         host.as_str(),
+        hosted,
     )
     .await
 }
@@ -590,6 +633,7 @@ async fn handle_absolute_http(req: Request<Incoming>, state: ForwardState) -> Re
         body_bytes,
         gate.as_ref(),
         &host,
+        false,
     )
     .await
 }
@@ -606,6 +650,7 @@ async fn inject_and_forward(
     body: Bytes,
     gate: Option<&Gate>,
     audit_host: &str,
+    hosted: bool,
 ) -> Response<Body> {
     // Continue the workload's trace when it sent one. On this plane the request
     // arrived through CONNECT + TLS interception, so `in_headers` are the real
@@ -648,7 +693,23 @@ async fn inject_and_forward(
         }
         None => path_and_query.to_string(),
     };
-    let url = format!("{base_url}{target_pq}");
+    if !target_pq.starts_with('/') {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "an origin-form request path is required",
+        );
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("{base_url}{target_pq}")) else {
+        return text(StatusCode::BAD_REQUEST, "invalid upstream URL");
+    };
+    // The HTTP client dials this parsed host. Check its canonical IP form even
+    // when the CONNECT authority was originally spelled as a hostname.
+    if let Err(e) = state
+        .egress
+        .check_literal(url.host_str().unwrap_or_default())
+    {
+        return text(StatusCode::FORBIDDEN, &e.to_string());
+    }
 
     // 2. Headers.
     let mut fwd = HeaderMap::with_capacity(in_headers.len());
@@ -701,6 +762,12 @@ async fn inject_and_forward(
         None => body,
     };
 
+    if hosted && !crate::hosted::permits_target(state, &url, &method, &injected) {
+        return text(
+            StatusCode::FORBIDDEN,
+            "published policy denies the resolved request",
+        );
+    }
     if !injected.is_empty() {
         info!(
             target: "seekrit_audit",
@@ -788,7 +855,7 @@ async fn inject_and_forward(
     let started = std::time::Instant::now();
     let resp = match state
         .client
-        .request(method, &url)
+        .request(method, url)
         .headers(fwd)
         .body(out_body)
         .send()
@@ -801,7 +868,10 @@ async fn inject_and_forward(
                 .record_request(PLANE_FORWARD, "upstream_error");
             return text(
                 StatusCode::BAD_GATEWAY,
-                &format!("upstream request failed: {}", crate::describe_error(&e)),
+                &format!(
+                    "upstream request failed: {}",
+                    crate::describe_error(&e.without_url())
+                ),
             );
         }
     };
@@ -950,14 +1020,14 @@ fn established() -> Response<Body> {
         .expect("valid response")
 }
 
-fn text(status: StatusCode, msg: &str) -> Response<Body> {
+pub(crate) fn text(status: StatusCode, msg: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .body(full(Bytes::from(format!("seekrit-proxy: {msg}\n"))))
         .expect("valid response")
 }
 
-fn full(bytes: Bytes) -> Body {
+pub(crate) fn full(bytes: Bytes) -> Body {
     Full::new(bytes).map_err(|never| match never {}).boxed()
 }
 

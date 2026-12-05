@@ -129,7 +129,7 @@ pub fn substitute_header<F: Fn(&str) -> Lookup>(
 
 /// `Some((scheme_and_spaces, decoded_text))` when `value` is a Basic credential
 /// in a header that carries one; `None` for anything to be scanned as text.
-fn basic_credential<'a>(name: &str, value: &'a [u8]) -> Option<(&'a [u8], String)> {
+pub(crate) fn basic_credential<'a>(name: &str, value: &'a [u8]) -> Option<(&'a [u8], String)> {
     const SCHEME: &[u8] = b"basic";
     if !name.eq_ignore_ascii_case("authorization")
         && !name.eq_ignore_ascii_case("proxy-authorization")

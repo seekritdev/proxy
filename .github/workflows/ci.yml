@@ -48,6 +48,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      - uses: actions/setup-node@v6
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Hosted launcher and HTTPS_PROXY with curl
+        if: runner.os == 'Linux'
+        run: cargo test --locked --lib launcher_and_curl -- --ignored
 
   image:
     runs-on: ubuntu-latest

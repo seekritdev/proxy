@@ -1,1 +1,5 @@
 /target
+/agent-session/
+/.wrangler/
+/hosted/cloudflare/.wrangler/
+/hosted/cloudflare/.dev.vars*

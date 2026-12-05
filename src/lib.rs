@@ -11,6 +11,7 @@ pub mod ca;
 pub mod config;
 pub mod egress;
 pub mod forward;
+pub mod hosted;
 pub mod peer;
 pub mod policy;
 pub mod proxy;
@@ -44,11 +45,14 @@ pub mod tickets;
 /// resolver is what closes the rebinding window: the addresses it approves are
 /// the addresses reqwest dials, with no second lookup in between.
 pub fn upstream_client(egress: std::sync::Arc<egress::Egress>) -> reqwest::Result<reqwest::Client> {
+    upstream_client_builder(egress).build()
+}
+
+fn upstream_client_builder(egress: std::sync::Arc<egress::Egress>) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("seekrit-proxy/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(egress::EgressResolver::new(egress)))
-        .build()
 }
 
 /// The HTTP client for seekrit's own API — resolve, policy, tasks, activity.

@@ -96,10 +96,15 @@ pub async fn load(
 /// [`load`] so the same code path serves a live response and a cached one —
 /// there is no second decryption path to keep in step.
 pub fn decode(body: &str, token: &str) -> Result<SecretStore, StartupError> {
+    decode_resolved(crate::resolve::parse(body)?, token)
+}
+
+pub(crate) fn decode_resolved(
+    resolved: seekrit_core::resolve::ResolveResponse,
+    token: &str,
+) -> Result<SecretStore, StartupError> {
     // Recover the token's private key first (cheap, fails fast before network).
     let key = TokenKey::parse(token).map_err(|e| StartupError::Token(e.to_string()))?;
-
-    let resolved = crate::resolve::parse(body)?;
 
     // Merged plaintext, before reference expansion. Held in plain `String`s only
     // for the length of this function (`decrypt_secret` returns one anyway);

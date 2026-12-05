@@ -72,15 +72,20 @@ impl Ca {
     }
 
     fn generate(cert_path: &str, key_path: &str) -> Result<Ca, CaError> {
+        let ca = Self::ephemeral()?;
+        std::fs::write(cert_path, ca.cert_pem()).map_err(|e| CaError::Io(e.to_string()))?;
+        write_private(key_path, &ca.issuer.key().serialize_pem())?;
+        Ok(ca)
+    }
+
+    /// A distinct in-memory trust root for one hosted agent session.
+    pub fn ephemeral() -> Result<Ca, CaError> {
         let key = KeyPair::generate().map_err(|e| CaError::Cert(e.to_string()))?;
         let params = ca_params()?;
         let cert = params
             .self_signed(&key)
             .map_err(|e| CaError::Cert(e.to_string()))?;
         let cert_pem = cert.pem();
-
-        std::fs::write(cert_path, &cert_pem).map_err(|e| CaError::Io(e.to_string()))?;
-        write_private(key_path, &key.serialize_pem())?;
 
         Ok(Ca::new(Issuer::new(params, key), cert_pem))
     }

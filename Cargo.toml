@@ -2,6 +2,7 @@
 name = "seekrit-proxy"
 version = "0.17.0"
 edition = "2021"
+default-run = "seekrit-proxy"
 rust-version = "1.88"
 description = "Egress proxy that swaps {{seekrit:NAME}} placeholders in outbound requests for decrypted secrets, so an (untrusted) agent never holds the plaintext. Zero-knowledge: decryption happens locally, gated by a per-upstream allowlist."
 license = "MIT"
@@ -94,6 +95,8 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
+# Sign a live policy for the hosted HTTPS integration test's ephemeral origin.
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 # Span-capture harness for the zero-knowledge leak test (tests/telemetry.rs).
 seekrit-telemetry = { path = "vendor/seekrit-telemetry", features = ["testing"] }
 # Tests exercise the proxy over real HTTP; `json` decodes the mock upstream's

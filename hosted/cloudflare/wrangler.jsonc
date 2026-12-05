@@ -1,0 +1,20 @@
+{
+  "name": "seekrit-hosted-agent-proxy",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-05",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "connect": [{ "protocol": "tcp", "port": 8788 }],
+  "durable_objects": {
+    "bindings": [{ "name": "HOSTED_PROXY", "class_name": "HostedProxyContainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HostedProxyContainer"] }],
+  "containers": [{
+    "class_name": "HostedProxyContainer",
+    "image": "../../Dockerfile",
+    "image_build_context": "../..",
+    "instance_type": "basic",
+    "max_instances": 1
+  }]
+}

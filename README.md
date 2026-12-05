@@ -17,6 +17,11 @@ way to the upstream. The agent only ever holds placeholders.
 
 ## Why
 
+For a remote agent, the [seekrit-hosted HTTPS proxy](hosted/README.md) accepts the same
+`{{seekrit:NAME}}` placeholders. A trusted launcher opens a session and gives the workload
+an `HTTPS_PROXY` login and a session-specific trust bundle. The hosted listener, launcher and
+Cloudflare configuration are part of this MIT-licensed source.
+
 `seekrit-run` is right for CI and containers you trust with their own keys —
 the process can read its environment. For an **untrusted or agentic** workload
 you don't want the key in the process at all, because anything in the process
