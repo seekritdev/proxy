@@ -70,3 +70,26 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build the hosted container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: PROXY_BINARY=seekrit-hosted-proxy
+          tags: seekrit-hosted:test
+          load: true
+          cache-from: type=gha
+      - name: Check the hosted TLS entrypoint
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$RUNNER_TEMP/key.pem" \
+            -out "$RUNNER_TEMP/cert.pem" 2>/dev/null
+          export SEEKRIT_PROXY_TLS_CERT="$(cat "$RUNNER_TEMP/cert.pem")"
+          export SEEKRIT_PROXY_TLS_KEY="$(cat "$RUNNER_TEMP/key.pem")"
+          cid=$(docker run -d -e SEEKRIT_PROXY_TLS_CERT -e SEEKRIT_PROXY_TLS_KEY \
+            -p 127.0.0.1::8443 seekrit-hosted:test)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          port=$(docker port "$cid" 8443/tcp | cut -d: -f2)
+          status=$(curl --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+            --max-time 10 --cacert "$RUNNER_TEMP/cert.pem" --noproxy '*' -o /dev/null \
+            --write-out '%{http_code}' -X POST "https://localhost:$port/v1/sessions")
+          test "$status" = 401

@@ -45,7 +45,6 @@ export class HostedProxyContainer extends DurableObject {
         if (!SEEKRIT_PROXY_TLS_CERT || !SEEKRIT_PROXY_TLS_KEY) throw new Error("missing endpoint TLS secrets");
         container.start({
           enableInternet: true,
-          entrypoint: ["/seekrit-hosted-proxy"],
           env: { SEEKRIT_PROXY_TLS_CERT, SEEKRIT_PROXY_TLS_KEY },
         });
       }

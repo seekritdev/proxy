@@ -51,8 +51,10 @@ RUN cargo build --release --locked --bins
 
 # ---- runtime stage: nothing but the binary ----------------------------------
 FROM scratch AS runtime
-COPY --from=build /build/target/release/seekrit-proxy /seekrit-proxy
-COPY --from=build /build/target/release/seekrit-hosted-proxy /seekrit-hosted-proxy
+# Select the service at build time. The hosted image starts the TLS listener
+# directly, including on runtimes that append command arguments to ENTRYPOINT.
+ARG PROXY_BINARY=seekrit-proxy
+COPY --from=build /build/target/release/${PROXY_BINARY} /seekrit-proxy
 
 # Reverse-proxy (8080) and forward-proxy (8081) default ports — documentation
 # only; the effective bind comes from the config / --listen. The proxy reads its
