@@ -226,7 +226,7 @@ async fn flush_once(
         let body = report_body(&now_iso(), policy_version, chunk);
         let sent = client
             .post(url)
-            .bearer_auth(token)
+            .bearer_auth(token.as_ref())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()

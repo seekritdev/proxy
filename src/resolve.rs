@@ -54,7 +54,7 @@ pub async fn fetch(
 
 /// Parse a resolve response body — freshly fetched, or read back from the cache.
 pub fn parse(body: &str) -> Result<ResolveResponse, StartupError> {
-    serde_json::from_str(body)
+    ResolveResponse::parse(body)
         .map_err(|e| StartupError::Resolve(format!("could not parse resolve response: {e}")))
 }
 
@@ -68,13 +68,17 @@ pub async fn fetch_body(
     let base = api_url.trim_end_matches('/');
     let url = format!("{base}/v1/resolve");
 
-    let resp = client
+    let mut request = client
         .get(&url)
         .bearer_auth(
             seekrit_core::crypto::service_token_auth(token)
                 .map_err(|e| ResolveFailure::Refused(e.to_string()))?,
         )
-        .header("accept", "application/json")
+        .header("accept", "application/json");
+    if seekrit_core::crypto::has_ml_kem(token) {
+        request = request.query(&[("grants", "ml-kem-1024")]);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| ResolveFailure::Unavailable(e.to_string()))?;

@@ -24,10 +24,12 @@
 pub mod b64;
 pub mod crypto;
 pub mod error;
+pub mod grant;
 pub mod interpolate;
 pub mod kms;
 pub mod policy;
 pub mod resolve;
 pub mod sign;
+pub mod token;
 
 pub use error::{CoreError, CoreResult};

@@ -215,6 +215,20 @@ impl CacheKey {
         }
     }
 
+    pub fn for_resolve(
+        api_url: &str,
+        token: &str,
+        branch: Option<&str>,
+        overrides: &[(String, String)],
+    ) -> Self {
+        let key = Self::new(api_url, token, branch, overrides);
+        if seekrit_core::crypto::has_ml_kem(token) {
+            key.with_ml_kem_1024()
+        } else {
+            key
+        }
+    }
+
     /// Derive the key for one **agent policy** fetch (`apps/proxy`, server
     /// policy mode).
     ///

@@ -77,9 +77,54 @@ pub fn wrap_to_public_key(plaintext: &[u8], recipient_jwk: &str) -> CoreResult<S
     ))
 }
 
+/// Whether a local credential advertises the ML-KEM-1024 grant capability.
+pub fn has_ml_kem(token: &str) -> bool {
+    token
+        .strip_prefix(TOKEN_PREFIX)
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(_, fields)| fields.starts_with("v3."))
+}
+
 /// Return only the independent v2 auth credential. Legacy tokens fail closed.
 /// Accept a full local bundle or an already stripped credential; never a key.
-pub fn service_token_auth(token: &str) -> CoreResult<&str> {
+pub fn service_token_auth(token: &str) -> CoreResult<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    if let Some((id, fields)) = token.split_once("_v3.") {
+        let mut parts = fields.split('.');
+        let (Some(auth), Some(key), Some(seed), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CoreError::MalformedToken(
+                "invalid upgraded service-token bundle".into(),
+            ));
+        };
+        if !id
+            .strip_prefix("skt_")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || auth.len() != 43
+            || !base64url(auth)
+            || !base64url(key)
+            || seed.len() != 86
+            || !base64url(seed)
+            || !matches!(seed.as_bytes().last(), Some(b'A' | b'Q' | b'g' | b'w'))
+        {
+            return Err(CoreError::MalformedToken(
+                "invalid upgraded service-token bundle".into(),
+            ));
+        }
+        let bearer = format!("{id}_v2.{auth}");
+        return Ok(Cow::Owned(bearer));
+    }
+    v2_auth(token).map(Cow::Borrowed)
+}
+
+fn base64url(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn v2_auth(token: &str) -> CoreResult<&str> {
     let invalid = || {
         CoreError::MalformedToken(
             "a v2 service token is required for API access; replace legacy tokens in the dashboard"
@@ -95,11 +140,6 @@ pub fn service_token_auth(token: &str) -> CoreResult<&str> {
         Some((auth, key)) => (auth, Some(key)),
         None => (parts, None),
     };
-    let base64url = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
     if auth.len() != 43 || !base64url(auth) || key.is_some_and(|k| !base64url(k)) {
         return Err(invalid());
     }
@@ -108,6 +148,7 @@ pub fn service_token_auth(token: &str) -> CoreResult<&str> {
 
 /// The private half of a service token, recovered from the `skt_…` string.
 pub struct TokenKey {
+    pub(crate) recipient: Option<Box<crate::token::MlKemRecipient>>,
     secret: SecretKey,
 }
 
@@ -156,7 +197,10 @@ pub fn provisioner_keys(root: &[u8]) -> CoreResult<ProvisionerKeys> {
         .as_bytes(),
     );
     Ok(ProvisionerKeys {
-        decryption: TokenKey { secret },
+        decryption: TokenKey {
+            secret,
+            recipient: None,
+        },
         authentication,
         authorization,
         id: format!("prv_{}", &b64::encode(digest.as_ref())[..32]),
@@ -175,6 +219,21 @@ impl TokenKey {
             .find('_')
             .ok_or_else(|| CoreError::MalformedToken("missing key segment".into()))?;
         let mut key_b64 = &rest[sep + 1..];
+        if let Some(v3) = key_b64.strip_prefix("v3.") {
+            service_token_auth(token)?;
+            let mut fields = v3.split('.').skip(1);
+            let (Some(pkcs8), Some(seed)) = (fields.next(), fields.next()) else {
+                return Err(CoreError::MalformedToken(
+                    "missing private key material".into(),
+                ));
+            };
+            let mut key = Self::from_pkcs8_base64(pkcs8)?;
+            key.recipient = Some(Box::new(crate::token::MlKemRecipient::from_seed(
+                &token[..TOKEN_PREFIX.len() + sep],
+                seed,
+            )?));
+            return Ok(key);
+        }
         if key_b64.starts_with("v2.") {
             service_token_auth(token)?;
             key_b64 = key_b64
@@ -192,6 +251,18 @@ impl TokenKey {
         Self::from_pkcs8_base64(key_b64)
     }
 
+    pub fn recipient(&self) -> Option<&crate::token::MlKemRecipient> {
+        self.recipient.as_deref()
+    }
+
+    pub fn open_layer(
+        &self,
+        org_id: Option<&str>,
+        layer: &crate::resolve::Layer,
+    ) -> CoreResult<Dek> {
+        crate::token::open_layer(self, self.recipient.as_deref(), org_id, layer)
+    }
+
     /// Recover the P-256 part shared by the v2 and upgraded local bundles.
     pub fn from_pkcs8_base64(key_b64: &str) -> CoreResult<TokenKey> {
         let der = Zeroizing::new(
@@ -200,7 +271,10 @@ impl TokenKey {
         );
         let secret = SecretKey::from_pkcs8_der(&der)
             .map_err(|_| CoreError::MalformedToken("private key is corrupted".into()))?;
-        Ok(TokenKey { secret })
+        Ok(TokenKey {
+            secret,
+            recipient: None,
+        })
     }
 }
 
@@ -276,9 +350,8 @@ impl Dek {
         Dek(material)
     }
 
-    /// The raw 32-byte key. Crate-internal so [`crate::kms`] can drive the
-    /// AES-GCM envelope ops without widening `Dek`'s public surface.
-    pub(crate) fn material(&self) -> &[u8; 32] {
+    /// Borrow the 32-byte key for a client that performs its own AES-GCM decryption.
+    pub fn material(&self) -> &[u8; 32] {
         &self.0
     }
 

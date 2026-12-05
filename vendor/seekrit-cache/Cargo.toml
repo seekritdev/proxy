@@ -2,7 +2,7 @@
 name = "seekrit-cache"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 description = "Opt-in last-known-good cache for seekrit machine clients: persists the /v1/resolve response (ciphertext + wrapped DEKs, never plaintext) so a workload can still boot while the API is unreachable."
 license = "MIT"
 repository = "https://github.com/seekritdev/proxy"
@@ -13,6 +13,7 @@ name = "seekrit_cache"
 path = "src/lib.rs"
 
 [dependencies]
+seekrit-core = { path = "../seekrit-core" }
 # Cache keys and the token fingerprint. Same SHA-256 the core crypto uses.
 sha2 = "0.11"
 

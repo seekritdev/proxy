@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use seekrit_core::crypto::{secret_aad, unwrap_dek, TokenKey};
+use seekrit_core::crypto::{secret_aad, TokenKey};
 use seekrit_core::interpolate::interpolate_secrets;
 use zeroize::Zeroizing;
 
@@ -107,7 +107,8 @@ pub fn decode(body: &str, token: &str) -> Result<SecretStore, StartupError> {
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     // Layers arrive lowest precedence first (groups → app); later writes win.
     for layer in &resolved.layers {
-        let dek = unwrap_dek(&layer.wrapped_dek, &key)
+        let dek = key
+            .open_layer(resolved.scope.org_id.as_deref(), layer)
             .map_err(|e| StartupError::Decrypt(e.to_string()))?;
         for secret in &layer.secrets {
             let aad = secret_aad(&layer.environment_id, &secret.name);

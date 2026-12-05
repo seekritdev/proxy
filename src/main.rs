@@ -771,7 +771,7 @@ fn open_cache(
 ) -> Result<Lkg, seekrit_cache::CacheError> {
     let cache = Cache::with_optional_dir(config.dir.clone(), config.max_age)?;
     Ok(Lkg {
-        key: CacheKey::new(api_url, token, None, &[]),
+        key: CacheKey::for_resolve(api_url, token, None, &[]),
         cache,
     })
 }
@@ -1021,7 +1021,7 @@ mod tests {
         fn lkg_with_max_age(&self, max_age: Duration) -> Lkg {
             Lkg {
                 cache: Cache::new(self.0.clone(), max_age),
-                key: CacheKey::new("https://api.seekrit.dev", TOKEN, None, &[]),
+                key: CacheKey::for_resolve("https://api.seekrit.dev", TOKEN, None, &[]),
             }
         }
     }

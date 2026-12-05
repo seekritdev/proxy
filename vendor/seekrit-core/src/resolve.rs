@@ -4,10 +4,11 @@
 //! into [`ResolveResponse`]. The server returns ciphertext + per-principal
 //! wrapped DEKs only, never plaintext (the zero-knowledge invariant).
 
+use crate::grant::GrantMetadata;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-pub struct ResolveResponse<G = LegacyGrant> {
+pub struct ResolveResponse<G = GrantMetadata> {
     pub scope: Scope,
     /// Lowest precedence first (composed groups → the app environment).
     pub layers: Vec<Layer<G>>,
@@ -27,7 +28,7 @@ pub struct Scope {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Layer<G = LegacyGrant> {
+pub struct Layer<G = GrantMetadata> {
     /// "group" or "app".
     pub source: String,
     pub environment_id: String,
@@ -41,22 +42,23 @@ pub struct Layer<G = LegacyGrant> {
     pub secrets: Vec<SecretBlob>,
 }
 
-/// The default reader accepts legacy and pre-generation replies only.
-#[derive(Debug, Deserialize)]
-pub struct LegacyGrant {
-    #[serde(default, rename = "keyGeneration")]
-    _generation: SupportedGeneration,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct SecretBlob {
     pub name: String,
     pub ciphertext: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-enum SupportedGeneration {
-    #[default]
-    #[serde(rename = "legacy")]
-    Legacy,
+impl ResolveResponse {
+    /// Validate the encrypted layer metadata on live and cached responses alike.
+    pub fn parse(body: &str) -> Result<Self, serde_json::Error> {
+        use serde::de::Error;
+        let response: Self = serde_json::from_str(body)?;
+        for layer in &response.layers {
+            layer
+                .grant
+                .parse_envelope(&layer.wrapped_dek)
+                .map_err(serde_json::Error::custom)?;
+        }
+        Ok(response)
+    }
 }
