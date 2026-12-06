@@ -592,6 +592,18 @@ async fn serve() -> i32 {
                 return 1;
             }
         };
+        if ca.is_legacy_p256() {
+            // Kept, not rotated: rotating would break every workload that
+            // trusts this certificate, and nothing outside the workload judges
+            // it. The operator rotates on their own schedule.
+            warn!(
+                "the interception CA at {} has a P-256 key; new CAs are generated on P-384, \
+                 the size browser root programs now ask CAs to use. It still works. To \
+                 rotate, delete {} and {}, restart, and re-install the new certificate in \
+                 the workload",
+                fc.ca_cert_path, fc.ca_cert_path, fc.ca_key_path
+            );
+        }
         let listener = match tokio::net::TcpListener::bind(fc.listen).await {
             Ok(l) => l,
             Err(e) => {

@@ -74,9 +74,19 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body-util = "0.1"
 futures-util = "0.3"
 bytes = "1"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rcgen = "0.14"
+# X25519MLKEM768 on both TLS legs (src/tls.rs). rustls ships the hybrid only for
+# aws-lc-rs (a C/CMake build in every release target), so the ML-KEM half is
+# RustCrypto's — the same crate `seekrit-core`'s HPKE already links. `hazmat`
+# documents the seeded Encaps used to keep an RNG failure a returned error;
+# `zeroize` wipes the client's decapsulation key on drop.
+ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
+# The upstream leg's TLS config is built here rather than by reqwest (to carry
+# the provider above), so it names the same Mozilla root set reqwest's
+# `rustls-tls` feature would have.
+webpki-roots = "1"
 
 # Config (TOML) + resolve response deserialization.
 serde = { version = "1", features = ["derive"] }
@@ -102,6 +112,13 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
 ] }
+
+# Interop check for src/tls.rs's X25519MLKEM768 (tests/pq_tls.rs): rustls' own
+# hybrid on aws-lc-rs is an independent implementation to handshake against in
+# both directions. Test-only — the release binary stays on ring, with no C/CMake
+# build. Skipped on Windows, where aws-lc's assembly build is the riskiest.
+[target.'cfg(not(windows))'.dev-dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
 [profile.release]
 opt-level = "z"

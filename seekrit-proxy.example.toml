@@ -82,9 +82,9 @@ allow = ["EXAMPLE_API_KEY"]
 # #   "deny"             — refuse it (403). Strict: only ruled hosts are reachable.
 # unmatched_host_policy = "tunnel"
 #
-# # The interception CA. Generated + persisted on first run if absent; install
-# # ca_cert into the workload's trust store (e.g. NODE_EXTRA_CA_CERTS,
-# # SSL_CERT_FILE, REQUESTS_CA_BUNDLE, or the system store).
+# # The interception CA. Generated (ECDSA P-384) + persisted on first run if
+# # absent; install ca_cert into the workload's trust store (e.g.
+# # NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, or the system store).
 # ca_cert = "seekrit-proxy-ca.pem"
 # ca_key = "seekrit-proxy-ca-key.pem"
 #

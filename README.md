@@ -157,6 +157,14 @@ export NODE_EXTRA_CA_CERTS=$PWD/seekrit-proxy-ca.pem   # or SSL_CERT_FILE, etc.
 export ANTHROPIC_API_KEY='{{seekrit:EXAMPLE_API_KEY}}'
 ```
 
+
+Both TLS legs offer the hybrid post-quantum group **X25519MLKEM768** first
+(`src/tls.rs`: *ring* X25519 + RustCrypto ML-KEM-768, interop-tested against
+rustls' aws-lc-rs hybrid in `tests/pq_tls.rs`), falling back to X25519, P-256,
+and P-384. A generated CA is **ECDSA P-384**; minted leaves are **P-256**. A
+P-256 CA from an earlier version keeps working and is flagged with a startup
+warning — delete both CA files and restart to rotate it.
+
 Both modes can run at once (on different ports) from one config.
 
 ## Operation constraints

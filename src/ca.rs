@@ -9,13 +9,23 @@
 //! The CA private key never leaves this host, and it only ever signs leaves for
 //! hosts the config says to intercept. Everything is in-memory except the two
 //! persisted CA files.
+//!
+//! **Key sizes follow the 2026-12 root-program direction** (Chrome distrusts
+//! P-256 CA keys in its root store from 2027-03-15; Chrome and Mozilla both
+//! point CAs at P-384 or RSA-3072). This CA is trusted by the workload, not by a
+//! root program, so nothing breaks either way — but a generated CA is **P-384**
+//! so it does not become the odd one out. Leaves stay **P-256**: the rule is
+//! about CA keys, and a P-384 leaf costs ~2 ms more per handshake, where the
+//! CA's curve costs only at mint time (once per host). A P-256 CA already on
+//! disk keeps working; [`Ca::is_legacy_p256`] lets the caller say so.
+//! Key exchange is [`crate::tls`]'s, which negotiates X25519MLKEM768.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
@@ -72,7 +82,7 @@ impl Ca {
     }
 
     fn generate(cert_path: &str, key_path: &str) -> Result<Ca, CaError> {
-        let key = KeyPair::generate().map_err(|e| CaError::Cert(e.to_string()))?;
+        let key = KeyPair::generate_for(CA_ALG).map_err(|e| CaError::Cert(e.to_string()))?;
         let params = ca_params()?;
         let cert = params
             .self_signed(&key)
@@ -99,6 +109,19 @@ impl Ca {
         &self.cert_pem
     }
 
+    /// The CA key's signature algorithm, e.g. ECDSA P-384 with SHA-384.
+    pub fn key_algorithm(&self) -> &'static SignatureAlgorithm {
+        self.issuer.key().algorithm()
+    }
+
+    /// Whether this is a P-256 CA from before CAs were generated on P-384. It
+    /// still works — the workload, not a root program, decides what it trusts —
+    /// so the caller warns rather than rotating it: a silent rotation would
+    /// break every workload that trusts the old certificate.
+    pub fn is_legacy_p256(&self) -> bool {
+        self.key_algorithm() == &PKCS_ECDSA_P256_SHA256
+    }
+
     /// A rustls `ServerConfig` presenting a freshly minted (and cached) leaf for
     /// `host`, so we can terminate TLS for that host.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>, CaError> {
@@ -114,6 +137,22 @@ impl Ca {
     }
 
     fn mint_server_config(&self, host: &str) -> Result<ServerConfig, CaError> {
+        let (leaf, leaf_key) = self.mint_leaf(host)?;
+        let cert_chain: Vec<CertificateDer<'static>> = vec![leaf];
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+
+        // Explicit provider so we never depend on a process-wide default; it is
+        // the one that offers X25519MLKEM768.
+        ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CaError::Tls(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .map_err(|e| CaError::Tls(e.to_string()))
+    }
+
+    /// A leaf for `host`, on a fresh [`LEAF_ALG`] key, signed by this CA.
+    fn mint_leaf(&self, host: &str) -> Result<(CertificateDer<'static>, KeyPair), CaError> {
         let mut params = CertificateParams::new(vec![host.to_string()])
             .map_err(|e| CaError::Cert(e.to_string()))?;
         params.distinguished_name.push(DnType::CommonName, host);
@@ -123,23 +162,19 @@ impl Ca {
             .extended_key_usages
             .push(ExtendedKeyUsagePurpose::ServerAuth);
 
-        let leaf_key = KeyPair::generate().map_err(|e| CaError::Cert(e.to_string()))?;
+        let leaf_key = KeyPair::generate_for(LEAF_ALG).map_err(|e| CaError::Cert(e.to_string()))?;
         let leaf = params
             .signed_by(&leaf_key, &self.issuer)
             .map_err(|e| CaError::Cert(e.to_string()))?;
-
-        let cert_chain: Vec<CertificateDer<'static>> = vec![leaf.der().clone()];
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-
-        // Explicit provider so we never depend on a process-wide default.
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| CaError::Tls(e.to_string()))?
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key_der)
-            .map_err(|e| CaError::Tls(e.to_string()))
+        Ok((leaf.der().clone(), leaf_key))
     }
 }
+
+/// A newly generated CA's key: P-384, per the root programs' direction for CAs.
+const CA_ALG: &SignatureAlgorithm = &PKCS_ECDSA_P384_SHA384;
+
+/// Every leaf's key: P-256, cheaper per handshake and unaffected by CA rules.
+const LEAF_ALG: &SignatureAlgorithm = &PKCS_ECDSA_P256_SHA256;
 
 /// The fixed CA certificate parameters. Kept in one place so `generate` and
 /// `load` produce a byte-identical subject (leaves must chain to the same CA).
@@ -202,6 +237,51 @@ mod tests {
         assert_eq!(ca2.cert_pem(), ca.cert_pem());
         ca2.server_config("other.example.com").unwrap();
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_paths(tag: &str) -> (std::path::PathBuf, String, String) {
+        let dir =
+            std::env::temp_dir().join(format!("seekrit-proxy-ca-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("ca.pem").to_str().unwrap().to_string();
+        let key = dir.join("ca-key.pem").to_str().unwrap().to_string();
+        (dir, cert, key)
+    }
+
+    #[test]
+    fn a_fresh_ca_is_p384_and_its_leaves_are_p256() {
+        let (dir, cert, key) = temp_paths("curves");
+        let ca = Ca::load_or_generate(&cert, &key).unwrap();
+        assert_eq!(ca.key_algorithm(), &PKCS_ECDSA_P384_SHA384);
+        assert!(!ca.is_legacy_p256());
+        // Persisted as P-384: reading the key back gives the same curve.
+        let reloaded = Ca::load_or_generate(&cert, &key).unwrap();
+        assert_eq!(reloaded.key_algorithm(), &PKCS_ECDSA_P384_SHA384);
+
+        let (_leaf, leaf_key) = ca.mint_leaf("api.example.com").unwrap();
+        assert_eq!(leaf_key.algorithm(), &PKCS_ECDSA_P256_SHA256);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A CA generated before the switch: loaded as-is, flagged, still minting.
+    #[test]
+    fn a_p256_ca_on_disk_keeps_working_and_is_flagged() {
+        let (dir, cert, key) = temp_paths("legacy");
+        let legacy_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let legacy_cert = ca_params().unwrap().self_signed(&legacy_key).unwrap();
+        std::fs::write(&cert, legacy_cert.pem()).unwrap();
+        std::fs::write(&key, legacy_key.serialize_pem()).unwrap();
+
+        let ca = Ca::load_or_generate(&cert, &key).unwrap();
+        assert!(ca.is_legacy_p256());
+        // Not rotated: the certificate the workload trusts is the one on disk.
+        assert_eq!(ca.cert_pem(), legacy_cert.pem());
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            legacy_key.serialize_pem()
+        );
+        ca.server_config("api.example.com").unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

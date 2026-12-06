@@ -22,6 +22,7 @@ pub mod substitute;
 pub mod tasks;
 pub mod telemetry;
 pub mod tickets;
+pub mod tls;
 
 /// The HTTP client the data planes use to reach an upstream.
 ///
@@ -43,8 +44,14 @@ pub mod tickets;
 /// **DNS goes through [`egress`].** Installing the gate as the client's own
 /// resolver is what closes the rebinding window: the addresses it approves are
 /// the addresses reqwest dials, with no second lookup in between.
+///
+/// **TLS is [`tls::client_config`]**, which offers X25519MLKEM768 first. reqwest's
+/// own `rustls-tls` config is *ring*'s stock provider, which has no post-quantum
+/// key exchange — so without this the upstream leg would be the one classical
+/// hop in a chain the workload negotiated as post-quantum.
 pub fn upstream_client(egress: std::sync::Arc<egress::Egress>) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .use_preconfigured_tls(tls::client_config())
         .user_agent(concat!("seekrit-proxy/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(egress::EgressResolver::new(egress)))
@@ -57,9 +64,10 @@ pub fn upstream_client(egress: std::sync::Arc<egress::Egress>) -> reqwest::Resul
 /// an *agent* steering this proxy at an internal address; the API base URL is
 /// operator configuration, and a self-hosted control plane on a private network
 /// is a legitimate deployment rather than an attack. Running it through the gate
-/// would refuse that for no security gain.
+/// would refuse that for no security gain. Same TLS as [`upstream_client`].
 pub fn api_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .use_preconfigured_tls(tls::client_config())
         .user_agent(concat!("seekrit-proxy/", env!("CARGO_PKG_VERSION")))
         .build()
 }
