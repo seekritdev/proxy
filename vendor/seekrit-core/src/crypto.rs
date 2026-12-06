@@ -154,9 +154,48 @@ pub struct TokenKey {
 
 pub struct ProvisionerKeys {
     pub decryption: TokenKey,
+    target_key: crate::token::MlKemRecipient,
     pub authentication: Zeroizing<Vec<u8>>,
     pub authorization: Zeroizing<Vec<u8>>,
     pub id: String,
+}
+
+impl ProvisionerKeys {
+    /// The registered P-256 identity signs the ML-KEM-1024 target key derived from the
+    /// same root. The key is deterministic, so the proof is too in what it binds: the
+    /// dashboard computes the identical proof at registration, and a provisioner
+    /// registered before target keys existed publishes it once. The broker can relay
+    /// the proof but cannot substitute a recipient, because only the root signs.
+    pub fn target_key_proof(&self) -> CoreResult<String> {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let public = self.target_key.public_key()?;
+        let binding = serde_json::to_vec(&["seekrit/provisioner-target-key/v1", &self.id, public])
+            .map_err(|e| CoreError::Crypto(e.to_string()))?;
+        let signer = SigningKey::from(&self.decryption.secret);
+        let signature: Signature = signer.sign(&binding);
+        Ok(format!("{public}.{}", b64::encode(&signature.to_bytes())))
+    }
+
+    pub fn open_target(
+        &self,
+        wrapped: &str,
+        org_id: &str,
+        target_id: &str,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        if wrapped.starts_with("wd1.") {
+            return unwrap_wrapped_key(wrapped, &self.decryption);
+        }
+        let fields = split_blob(wrapped, "ptc1", 2)?;
+        let info = serde_json::to_vec(&[
+            "seekrit/provisioner-target/ptc1",
+            org_id,
+            &self.id,
+            target_id,
+            self.target_key.public_key()?,
+        ])
+        .map_err(|e| CoreError::Crypto(e.to_string()))?;
+        self.target_key.open_hpke(fields[0], fields[1], &info)
+    }
 }
 
 /// Separate authentication from decryption even when deployment supplies only
@@ -196,14 +235,19 @@ pub fn provisioner_keys(root: &[u8]) -> CoreResult<ProvisionerKeys> {
         )
         .as_bytes(),
     );
+    let id = format!("prv_{}", &b64::encode(digest.as_ref())[..32]);
+    let mut seed = Zeroizing::new(vec![0u8; 64]);
+    hk.expand(b"seekrit/provisioner/target/ml-kem-1024/v1", seed.as_mut())
+        .map_err(|_| CoreError::Crypto("target key derivation failed".into()))?;
     Ok(ProvisionerKeys {
+        target_key: crate::token::MlKemRecipient::from_seed_bytes(&id, seed)?,
         decryption: TokenKey {
             secret,
             recipient: None,
         },
         authentication,
         authorization,
-        id: format!("prv_{}", &b64::encode(digest.as_ref())[..32]),
+        id,
     })
 }
 

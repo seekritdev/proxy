@@ -62,6 +62,10 @@ impl MlKemRecipient {
             b64::decode(seed)
                 .map_err(|_| Error::MalformedToken("invalid ML-KEM-1024 seed".into()))?,
         );
+        Self::from_seed_bytes(id, seed)
+    }
+
+    pub(crate) fn from_seed_bytes(id: &str, seed: Zeroizing<Vec<u8>>) -> Result<Self> {
         if seed.len() != 64 {
             return Err(Error::MalformedToken(
                 "invalid ML-KEM-1024 seed length".into(),
@@ -86,6 +90,10 @@ impl MlKemRecipient {
             })
             .as_ref()
             .map_err(|_| Error::MalformedToken("invalid ML-KEM-1024 seed".into()))
+    }
+
+    pub(crate) fn public_key(&self) -> Result<&str> {
+        Ok(&self.key()?.public)
     }
 
     /// Authenticate an upgraded grant and recover its environment key.
@@ -135,7 +143,7 @@ impl MlKemRecipient {
         )?))
     }
 
-    fn open_hpke(
+    pub(crate) fn open_hpke(
         &self,
         encapsulation: &str,
         ciphertext: &str,
