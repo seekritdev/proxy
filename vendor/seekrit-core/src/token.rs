@@ -129,24 +129,55 @@ impl MlKemRecipient {
             &key.public,
         ])
         .map_err(|e| Error::Crypto(e.to_string()))?;
+        let bytes = self.open_hpke(encapsulation, ciphertext, &info)?;
+        Ok(Dek::from_material(bytes.as_slice().try_into().map_err(
+            |_| Error::Crypto("invalid environment key length".into()),
+        )?))
+    }
+
+    fn open_hpke(
+        &self,
+        encapsulation: &str,
+        ciphertext: &str,
+        info: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let invalid = || Error::Crypto("ML-KEM-1024 grant authentication failed".into());
         let enc = b64::decode(encapsulation).map_err(|_| invalid())?;
         let enc = <MlKem1024 as Kem>::EncappedKey::from_bytes(&enc).map_err(|_| invalid())?;
         let ct = b64::decode(ciphertext).map_err(|_| invalid())?;
-        let bytes = Zeroizing::new(
-            hpke::single_shot_open::<AesGcm256, HkdfSha512, MlKem1024>(
-                &OpModeR::Base,
-                &key.private,
-                &enc,
-                &info,
-                &ct,
-                &[],
-            )
-            .map_err(|_| invalid())?,
-        );
-        Ok(Dek::from_material(
-            bytes.as_slice().try_into().map_err(|_| invalid())?,
+        hpke::single_shot_open::<AesGcm256, HkdfSha512, MlKem1024>(
+            &OpModeR::Base,
+            &self.key()?.private,
+            &enc,
+            info,
+            &ct,
+            &[],
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| invalid())
+    }
+
+    pub(crate) fn open_kms(
+        &self,
+        org: &str,
+        key_id: &str,
+        version: u32,
+        purpose: &str,
+        wrapped: &str,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let parts = crate::crypto::split_blob(wrapped, "kw1", 2)?;
+        let info = serde_json::to_vec(&(
+            "seekrit/kms-grant/kw1",
+            org,
+            key_id,
+            version,
+            purpose,
+            "service_token",
+            &self.principal_id,
+            &self.key()?.public,
         ))
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+        self.open_hpke(parts[0], parts[1], &info)
     }
 }
 

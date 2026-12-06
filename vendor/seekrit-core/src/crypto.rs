@@ -255,6 +255,25 @@ impl TokenKey {
         self.recipient.as_deref()
     }
 
+    /// Open a versioned KMS grant using the original local service credential.
+    pub fn open_kms_grant(
+        &self,
+        org: &str,
+        key_id: &str,
+        version: u32,
+        purpose: &str,
+        wrapped: &str,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        if wrapped.starts_with("wd1.") {
+            return unwrap_wrapped_key(wrapped, self);
+        }
+        self.recipient()
+            .ok_or_else(|| {
+                CoreError::Crypto("KMS grant requires an upgraded service token".into())
+            })?
+            .open_kms(org, key_id, version, purpose, wrapped)
+    }
+
     pub fn open_layer(
         &self,
         org_id: Option<&str>,
