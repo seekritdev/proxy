@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/mileszim/seekrit/compare/proxy-v0.18.0...proxy-v0.19.0) (2026-12-06)
+
+
+### Features
+
+* **proxy:** X25519MLKEM768 on both TLS legs and a P-384 interception CA ([#736](https://github.com/mileszim/seekrit/issues/736)) ([df7cd16](https://github.com/mileszim/seekrit/commit/df7cd16dbec2046897e03c780e3b0c8c84577394))
+
 ## [0.18.0](https://github.com/mileszim/seekrit/compare/proxy-v0.17.0...proxy-v0.18.0) (2026-12-05)
 
 
