@@ -19,8 +19,8 @@ use std::net::TcpListener;
 use seekrit_proxy::secrets::{decode, load, SecretStore};
 use serde_json::Value;
 
-const MIXED: &str = include_str!("../../run/testdata/ml-kem-1024.json");
-const LEGACY: &str = include_str!("../../run/testdata/vectors.json");
+const MIXED: &str = include_str!("../testdata/run-ml-kem-1024.json");
+const LEGACY: &str = include_str!("../testdata/run-vectors.json");
 
 fn fixture() -> Value {
     serde_json::from_str(MIXED).expect("parse the shared ml-kem-1024.json")
