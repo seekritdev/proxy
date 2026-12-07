@@ -22,62 +22,25 @@
 //!   signature that does not verify is never a reason to fall back to an
 //!   unsigned or older-but-broader policy.
 //! - **Scope narrowing happens once.** `ticket.scopes ∩ rule.allow` is computed
-//!   in [`permits_secret`] and nowhere else, so the reverse and forward planes
-//!   cannot drift apart on what a session ticket means.
+//!   in [`Gate`] and nowhere else, so the reverse and forward planes cannot
+//!   drift apart on what a session ticket means.
+//!
+//! The decisions themselves — [`Gate`], [`PolicySnapshot`], [`accept_bundle`] —
+//! are [`seekrit_proxy_core::policy`]'s, shared with the hosted proxy. This
+//! module is the fetching, caching and refreshing around them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use seekrit_cache::{Cache, CacheKey, Lookup as CacheLookup};
-use seekrit_core::policy::{verify_bundle, Bundle, Rule, RuleSet, Transport};
+use seekrit_core::policy::Transport;
+use seekrit_proxy_core::policy::accept_bundle;
+pub use seekrit_proxy_core::policy::{Gate, PolicySnapshot};
 use tracing::{info, warn};
 
 use crate::config::{Config, PolicyConfig};
-
-/// The policy in force for one agent identity, plus what it came from.
-#[derive(Debug)]
-pub struct PolicySnapshot {
-    pub rules: RuleSet,
-    /// Agent identity id from the bundle (not the configured alias).
-    pub agent_id: String,
-    pub agent_slug: Option<String>,
-    pub version: u32,
-    /// Unix seconds. After this the snapshot permits nothing (fail closed).
-    pub expires_at: i64,
-    /// Thumbprint of the key that signed it, for logs and `/healthz`-style
-    /// introspection. Operator-facing, never a secret.
-    pub signer: String,
-}
-
-impl PolicySnapshot {
-    fn from_bundle(bundle: &Bundle) -> PolicySnapshot {
-        PolicySnapshot {
-            rules: bundle.rule_set(),
-            agent_id: bundle.agent.clone(),
-            agent_slug: bundle.agent_slug.clone(),
-            version: bundle.policy_version,
-            expires_at: bundle.expires_at,
-            signer: bundle.signer.kid.clone(),
-        }
-    }
-
-    /// True once the bundle's own expiry has passed. An expired snapshot is kept
-    /// (so the refusal can say *why*) but permits nothing.
-    pub fn is_expired(&self, now: i64) -> bool {
-        now >= self.expires_at
-    }
-
-    /// The rules to evaluate, or `None` when this snapshot has expired.
-    pub fn active_rules(&self, now: i64) -> Option<&RuleSet> {
-        if self.is_expired(now) {
-            None
-        } else {
-            Some(&self.rules)
-        }
-    }
-}
 
 /// Per-agent snapshots, each swappable independently.
 ///
@@ -143,55 +106,16 @@ impl PolicyStore {
             .any(|slot| slot.load().rules.permits_transport(host, transport))
     }
 
+    /// Every configured agent's current snapshot: the union the forward plane
+    /// decides a `CONNECT` from (see [`seekrit_proxy_core::policy::decide_host`]).
+    pub fn snapshots(&self) -> Vec<Arc<PolicySnapshot>> {
+        self.slots.values().map(|slot| slot.load_full()).collect()
+    }
+
     fn publish(&self, agent: &str, snapshot: PolicySnapshot) {
         if let Some(slot) = self.slots.get(agent) {
             slot.store(Arc::new(snapshot));
         }
-    }
-}
-
-/// The effective injection permission for one request: the matched rule's
-/// allowlist, narrowed by any session-ticket scopes.
-///
-/// `ticket.scopes ∩ rule.allow` is computed here and nowhere else, so the reverse
-/// and forward planes cannot drift on what a ticket means. A ticket can only ever
-/// *narrow*: an orchestrator that asks for a scope the published policy does not
-/// grant gets the policy's answer, not its own.
-///
-/// Owned rather than borrowed (a handful of short names) so it can outlive the
-/// policy snapshot guard it was derived from — the forward plane builds it in one
-/// function and injects in another.
-#[derive(Debug, Clone)]
-pub struct Gate {
-    allow: BTreeSet<String>,
-    scopes: Option<BTreeSet<String>>,
-}
-
-impl Gate {
-    pub fn new(rule: &Rule, scopes: Option<&BTreeSet<String>>) -> Gate {
-        Gate {
-            allow: rule.allow.clone(),
-            scopes: scopes.cloned(),
-        }
-    }
-
-    /// Whether `name` may be injected into this request.
-    pub fn permits(&self, name: &str) -> bool {
-        if let Some(scopes) = &self.scopes {
-            if !scopes.contains(name) {
-                return false;
-            }
-        }
-        self.allow.contains(name)
-    }
-
-    /// The names this request could inject, for a startup/debug log. Never values.
-    pub fn names(&self) -> Vec<&str> {
-        self.allow
-            .iter()
-            .filter(|n| self.permits(n))
-            .map(String::as_str)
-            .collect()
     }
 }
 
@@ -313,26 +237,23 @@ fn extract_envelope(body: &str) -> Result<String, PolicyError> {
 /// Verify an envelope end to end and turn it into a snapshot.
 ///
 /// Every check that decides whether this deployment may act on a bundle happens
-/// here: pinned signature, org/agent binding, expiry, and the ceiling.
+/// in [`accept_bundle`] (the decision core): pinned signature, org/agent binding,
+/// expiry, and the ceiling. This wrapper only supplies the local config.
 pub fn accept(
     envelope: &str,
     policy: &PolicyConfig,
     agent: &str,
     now: i64,
 ) -> Result<PolicySnapshot, PolicyError> {
-    let bundle = verify_bundle(envelope, &policy.signers)
-        .map_err(|e| PolicyError::Refused(e.to_string()))?;
-    bundle
-        .check_context(policy.org.as_deref(), Some(agent), now)
-        .map_err(|e| PolicyError::Refused(e.to_string()))?;
-    let snapshot = PolicySnapshot::from_bundle(&bundle);
-    if let Some(ceiling) = &policy.ceiling {
-        snapshot
-            .rules
-            .check_ceiling(ceiling)
-            .map_err(PolicyError::Refused)?;
-    }
-    Ok(snapshot)
+    accept_bundle(
+        envelope,
+        &policy.signers,
+        policy.org.as_deref(),
+        Some(agent),
+        now,
+        policy.ceiling.as_ref(),
+    )
+    .map_err(PolicyError::Refused)
 }
 
 /// The last-known-good cache for policy, when `[cache]` is enabled.
@@ -596,7 +517,7 @@ pub fn soonest_expiry(store: &PolicyStore, now: i64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seekrit_core::policy::{MethodSet, PathSet};
+    use seekrit_core::policy::{MethodSet, PathSet, Rule, RuleSet};
 
     fn rule(allow: &[&str]) -> Rule {
         Rule::new(
@@ -605,24 +526,6 @@ mod tests {
             PathSet::Any,
             allow.iter().map(|s| s.to_string()).collect(),
         )
-    }
-
-    #[test]
-    fn a_ticket_can_only_narrow() {
-        let rule = rule(&["KEY", "OTHER"]);
-        // No ticket: the rule decides.
-        let open = Gate::new(&rule, None);
-        assert!(open.permits("KEY"));
-        assert!(!open.permits("ABSENT"));
-        // A ticket narrows to its scopes.
-        let scopes: BTreeSet<String> = ["KEY".to_string()].into_iter().collect();
-        let narrowed = Gate::new(&rule, Some(&scopes));
-        assert!(narrowed.permits("KEY"));
-        assert!(!narrowed.permits("OTHER"));
-        assert_eq!(narrowed.names(), vec!["KEY"]);
-        // A ticket asking for more than the policy grants gets the policy's answer.
-        let greedy: BTreeSet<String> = ["ABSENT".to_string()].into_iter().collect();
-        assert!(!Gate::new(&rule, Some(&greedy)).permits("ABSENT"));
     }
 
     fn snapshot(expires_at: i64) -> PolicySnapshot {
@@ -634,14 +537,6 @@ mod tests {
             expires_at,
             signer: "kNc8".into(),
         }
-    }
-
-    #[test]
-    fn an_expired_snapshot_permits_nothing() {
-        let snap = snapshot(1_000);
-        assert!(snap.active_rules(999).is_some());
-        assert!(snap.is_expired(1_000));
-        assert!(snap.active_rules(1_001).is_none());
     }
 
     #[test]

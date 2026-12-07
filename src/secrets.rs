@@ -11,7 +11,7 @@
 //! API falls back to the last-known-good response instead of refusing to start
 //! (see `main.rs`). A *refused* resolve still fails closed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use seekrit_core::crypto::{secret_aad, TokenKey};
 use seekrit_core::interpolate::interpolate_secrets;
@@ -41,43 +41,9 @@ impl std::fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
-/// Resolved secret name → decrypted value (zeroized on drop).
-pub struct SecretStore {
-    map: HashMap<String, Zeroizing<String>>,
-}
-
-impl SecretStore {
-    /// Build a store from already-resolved name/value pairs, verbatim — no
-    /// reference expansion (that happens in [`load`], over the merged set). This
-    /// is the seam integration tests construct through, and where any future
-    /// non-resolve source would plug in.
-    pub fn from_values<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
-        SecretStore {
-            map: pairs
-                .into_iter()
-                .map(|(k, v)| (k, Zeroizing::new(v)))
-                .collect(),
-        }
-    }
-
-    /// The decrypted value for `name`, if present.
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.map.get(name).map(|z| z.as_str())
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    /// The resolved names (for a startup summary log — never the values).
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.map.keys().map(String::as_str)
-    }
-}
+/// Resolved secret name → decrypted value (zeroized on drop). Defined in the
+/// decision core so the hosted engine holds values in the same type.
+pub use seekrit_proxy_core::store::SecretStore;
 
 /// Fetch `/v1/resolve` and decrypt every layer into a [`SecretStore`], applying
 /// the same precedence as `seekrit-run`: groups first, then the app env on top.
@@ -122,11 +88,10 @@ pub fn decode(body: &str, token: &str) -> Result<SecretStore, StartupError> {
 
     let expanded =
         interpolate_secrets(&merged).map_err(|e| StartupError::Reference(e.to_string()))?;
-    let map: HashMap<String, Zeroizing<String>> = expanded
-        .values
-        .into_iter()
-        .map(|(name, value)| (name, Zeroizing::new(value)))
-        .collect();
-
-    Ok(SecretStore { map })
+    Ok(SecretStore::from_zeroizing(
+        expanded
+            .values
+            .into_iter()
+            .map(|(name, value)| (name, Zeroizing::new(value))),
+    ))
 }

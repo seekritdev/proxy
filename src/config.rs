@@ -468,15 +468,9 @@ pub struct SecretsConfig {
     pub refresh_interval: Option<Duration>,
 }
 
-/// What the forward proxy does with a request to a host that has no rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnmatchedPolicy {
-    /// Blind-tunnel it through untouched (no interception, no injection) so the
-    /// workload's other traffic keeps working. The default.
-    Tunnel,
-    /// Refuse it (HTTP `403`). Strict mode: only allowlisted hosts are reachable.
-    Deny,
-}
+/// What the forward proxy does with a request to a host that has no rule. The
+/// decision itself is the core's [`decide_host`](seekrit_proxy_core::policy::decide_host).
+pub use seekrit_proxy_core::policy::UnmatchedPolicy;
 
 /// The validated forward-proxy configuration.
 #[derive(Debug)]
@@ -994,92 +988,24 @@ fn validate_egress(raw: Option<RawEgress>) -> Result<crate::egress::EgressConfig
     })
 }
 
-/// Validate `[redaction]` — or synthesise the default when the block is absent.
-///
-/// This is the one block whose *absence* means on. Response redaction closes the
-/// half of the credential boundary substitution cannot reach, and a security
-/// control that only reaches deployments which went looking for it in the docs
-/// reaches almost none. Opting out is explicit and one line.
-///
-/// Two values are refused rather than clamped, because each would quietly turn
-/// the control into something other than what it says on the tin:
-///
-/// - a `min_length` below [`MIN_REDACTION_LENGTH`], which is how you end up
-///   scanning responses for `true` and shredding unrelated payloads;
-/// - an empty `placeholder`, which deletes the matched bytes and leaves a reader
-///   unable to tell a redaction from a field the upstream never sent.
+/// Validate `[redaction]` — or synthesise the default when the block is absent
+/// (the one block whose *absence* means on). See
+/// [`RedactionSettings::validate`](crate::redact::RedactionSettings::validate).
 fn validate_redaction(
     raw: Option<RawRedaction>,
 ) -> Result<Option<crate::redact::RedactionConfig>, ConfigError> {
-    use crate::redact::{RedactionConfig, Scan};
-
-    let Some(raw) = raw else {
-        return Ok(Some(RedactionConfig::default()));
-    };
-    if !raw.enabled.unwrap_or(true) {
-        return Ok(None);
+    // The rules (the empty placeholder, the length floor, the encoding names)
+    // are the decision core's, so the hosted proxy refuses the same settings.
+    crate::redact::RedactionSettings {
+        enabled: raw.as_ref().and_then(|r| r.enabled),
+        scan: raw.as_ref().and_then(|r| r.scan.clone()),
+        placeholder: raw.as_ref().and_then(|r| r.placeholder.clone()),
+        min_length: raw.as_ref().and_then(|r| r.min_length),
+        encodings: raw.and_then(|r| r.encodings),
     }
-
-    let scan = match raw.scan.as_deref() {
-        None | Some("injected") => Scan::Injected,
-        Some("all") => Scan::All,
-        Some(other) => {
-            return Err(ConfigError::Redaction(format!(
-                "unknown scan {other:?} — use \"injected\" (this request's own substitutions) or \"all\" (every resolved secret)"
-            )))
-        }
-    };
-
-    let mut config = RedactionConfig {
-        scan,
-        ..RedactionConfig::default()
-    };
-
-    if let Some(placeholder) = raw.placeholder {
-        if placeholder.is_empty() {
-            return Err(ConfigError::Redaction(
-                "placeholder must not be empty — an empty one deletes the matched bytes, so a \
-                 reader cannot tell a redaction from a field the upstream never sent"
-                    .into(),
-            ));
-        }
-        config.placeholder = placeholder;
-    }
-
-    if let Some(min_length) = raw.min_length {
-        if min_length < MIN_REDACTION_LENGTH {
-            return Err(ConfigError::Redaction(format!(
-                "min_length {min_length} is below the {MIN_REDACTION_LENGTH}-byte floor — matching \
-                 values that short rewrites unrelated response bytes far more often than it \
-                 catches a credential"
-            )));
-        }
-        config.min_length = min_length;
-    }
-
-    if let Some(encodings) = raw.encodings {
-        config.percent = false;
-        config.json = false;
-        for e in &encodings {
-            match e.as_str() {
-                "percent" => config.percent = true,
-                "json" => config.json = true,
-                other => {
-                    return Err(ConfigError::Redaction(format!(
-                        "unknown encoding {other:?} — known encodings are \"percent\" and \"json\" \
-                         (the exact value is always matched)"
-                    )))
-                }
-            }
-        }
-    }
-
-    Ok(Some(config))
+    .validate()
+    .map_err(ConfigError::Redaction)
 }
-
-/// Floor on `[redaction] min_length`. Below this the matcher does more damage to
-/// ordinary responses than it prevents.
-const MIN_REDACTION_LENGTH: usize = 6;
 
 /// Validate `[ratchet]` into the ordered state machine `crate::ratchet` runs.
 ///

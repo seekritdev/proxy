@@ -30,6 +30,7 @@ use tracing::{info, warn};
 use arc_swap::ArcSwap;
 
 use seekrit_core::policy::{Decision, Rule};
+use seekrit_proxy_core::policy::authorize;
 
 use crate::activity::{ActivityLog, Cell};
 use crate::approval::{describe_refusal, ApprovalStore, Outcome};
@@ -343,23 +344,23 @@ async fn forward(state: AppState, req: Request, span: &tracing::Span) -> Result<
     // in the operator's file, not chosen by the agent, so a rule's
     // `https_ports`/`http_ports` have nothing to narrow here. They bind the
     // forward plane, where the agent dials whatever it likes.
-    let rule: &Rule = match rules.find(&route.host, None, method.as_str(), rest) {
-        Some((index, rule)) => {
-            span.record(seekrit_telemetry::attr::POLICY_RULE, index as i64);
-            rule
-        }
-        None => {
-            let verdict = rules.evaluate(&route.host, None, method.as_str(), rest);
-            note(
-                &state,
-                &route.host,
-                method.as_str(),
-                verdict.decision.reason(),
-                verdict.rule_index,
-            );
-            return Err(Reject::Operation(verdict.decision));
-        }
-    };
+    let (index, rule): (usize, &Rule) =
+        match authorize(rules, &route.host, None, method.as_str(), rest) {
+            Ok((index, rule)) => {
+                span.record(seekrit_telemetry::attr::POLICY_RULE, index as i64);
+                (index, rule)
+            }
+            Err(verdict) => {
+                note(
+                    &state,
+                    &route.host,
+                    method.as_str(),
+                    verdict.decision.reason(),
+                    verdict.rule_index,
+                );
+                return Err(Reject::Operation(verdict.decision));
+            }
+        };
 
     // The ratchet is an overlay on top of policy, applied after it and only ever
     // subtracting: a run that has already touched something protected loses
@@ -400,9 +401,7 @@ async fn forward(state: AppState, req: Request, span: &tracing::Span) -> Result<
     let gate = Gate::new(rule, effective_scopes);
     let store = state.store.load_full();
     let store = store.as_ref();
-    let rule_index = rules
-        .find(&route.host, None, method.as_str(), rest)
-        .map(|(i, _)| i);
+    let rule_index = Some(index);
     let activity = state.activity.clone();
     let cell = |decision: &'static str| Cell {
         host: route.host.clone(),
@@ -411,31 +410,20 @@ async fn forward(state: AppState, req: Request, span: &tracing::Span) -> Result<
         rule_index,
     };
     let lookup = |name: &str| -> Lookup {
-        if !gate.permits(name) {
-            // Recorded here rather than at the response, which is the only place
-            // that knows *which* placeholder was refused — and a review wants the
-            // name, since "the agent keeps reaching for a secret it may not use"
-            // is the clearest under-permission signal there is.
-            if let Some(log) = activity.as_ref() {
-                log.record(
-                    cell("secret_not_allowed"),
-                    std::slice::from_ref(&name.to_string()),
-                );
-            }
-            return Lookup::Denied;
+        let looked_up = gate.lookup(name, |n| store.get(n));
+        // Recorded here rather than at the response, which is the only place
+        // that knows *which* placeholder was refused — and a review wants the
+        // name, since "the agent keeps reaching for a secret it may not use" is
+        // the clearest under-permission signal there is.
+        let refused = match looked_up {
+            Lookup::Denied => Some("secret_not_allowed"),
+            Lookup::Unknown => Some("unknown_secret"),
+            Lookup::Value(_) => None,
+        };
+        if let (Some(decision), Some(log)) = (refused, activity.as_ref()) {
+            log.record(cell(decision), std::slice::from_ref(&name.to_string()));
         }
-        match store.get(name) {
-            Some(v) => Lookup::Value(v.to_string()),
-            None => {
-                if let Some(log) = activity.as_ref() {
-                    log.record(
-                        cell("unknown_secret"),
-                        std::slice::from_ref(&name.to_string()),
-                    );
-                }
-                Lookup::Unknown
-            }
-        }
+        looked_up
     };
 
     let mut injected: BTreeSet<String> = BTreeSet::new();
@@ -642,27 +630,9 @@ fn echo_reporter(
     }
 }
 
-/// The 403 body for an operation refusal.
-///
-/// Names the constraint that decided rather than saying "denied": a default-deny
-/// policy fails in exactly the confusing direction, and an agent's operator is
-/// usually reading this line in a log at 1am.
-pub fn describe_operation(decision: Decision) -> String {
-    match decision {
-        Decision::Allow => "permitted".to_string(),
-        Decision::NoRule => "no policy rule covers this upstream".to_string(),
-        Decision::PortNotAllowed => {
-            "this scheme or port is not permitted toward this upstream".to_string()
-        }
-        Decision::MethodNotAllowed => {
-            "this method is not permitted toward this upstream".to_string()
-        }
-        Decision::PathNotAllowed => "this path is not permitted toward this upstream".to_string(),
-        Decision::SecretNotAllowed => {
-            "that secret is not permitted toward this upstream".to_string()
-        }
-    }
-}
+/// The 403 body for an operation refusal — the decision core's text, so the
+/// hosted proxy refuses in the same words.
+pub use seekrit_proxy_core::policy::describe_operation;
 
 /// Hop-by-hop headers (RFC 7230 §6.1) must not be forwarded by a proxy.
 fn is_hop_by_hop(name: &HeaderName) -> bool {

@@ -1,0 +1,47 @@
+[package]
+name = "seekrit-proxy-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "The decision core of seekrit-proxy: placeholder substitution, response redaction, the injection gate and host/port decisions over seekrit-core's policy evaluator, and (feature `mint`) interception CA + leaf minting. No I/O, no async, no TLS — so the self-hosted proxy and the hosted (WASM) one run the same code."
+license = "MIT"
+repository = "https://github.com/seekritdev/proxy"
+publish = false
+
+[lib]
+name = "seekrit_proxy_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Interception CA generation and per-host leaf minting, as DER. Off by default so
+# a substitution-only consumer compiles no X.509 code at all. Signing is
+# RustCrypto (p256/p384) under rcgen's backend-free API: no `ring`, no C, so the
+# same code builds for wasm32-unknown-unknown without a cross clang.
+mint = ["dep:rcgen", "dep:p256", "dep:p384", "dep:sha2", "dep:getrandom"]
+
+[dependencies]
+# Policy bundles, rules and the evaluator live here; this crate re-exports them
+# rather than forking them (`policy` module). Transport-free, pure RustCrypto.
+seekrit-core = { path = "../seekrit-core" }
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+# The JSON-string-escaped form of a value is one of the redaction needles; using
+# the same encoder an upstream's JSON library would is the point.
+serde_json = "1"
+
+# --- feature `mint` ----------------------------------------------------------
+# No default features: that drops rcgen's `ring` backend (and its C build). Keys
+# are supplied through rcgen's `SigningKey` trait instead (src/mint.rs).
+rcgen = { version = "0.14", default-features = false, features = ["pem"], optional = true }
+# The same RustCrypto curves (and versions) seekrit-core already uses.
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"], optional = true }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"], optional = true }
+sha2 = { version = "0.11", optional = true }
+# Key generation. On wasm32-unknown-unknown the embedder supplies the backend
+# (see crates/seekrit-proxy-wasm); natively it is the OS CSPRNG.
+getrandom = { version = "0.4", optional = true }
+
+[dev-dependencies]
+# Reads the shared vector files (tests/*_vectors.rs).
+serde_json = "1"

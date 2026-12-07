@@ -48,11 +48,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use seekrit_core::policy::{Decision, Transport};
+use seekrit_core::policy::{Decision, RuleSet, Transport};
+use seekrit_proxy_core::policy::{
+    authorize, decide_host, describe_port, describe_unmatched, HostDecision,
+};
 
 use crate::activity::{ActivityLog, Cell};
 use crate::approval::{describe_refusal, ApprovalStore, Outcome};
-use crate::config::{Config, UnmatchedPolicy};
+use crate::config::Config;
 use crate::policy::{now_secs, Gate, PolicyStore};
 use crate::proxy::describe_operation;
 use crate::ratchet::{RatchetStore, DEFAULT_SESSION};
@@ -144,35 +147,22 @@ impl ForwardReject {
     }
 }
 
-/// The 403 body for a scheme/port refusal: which one, and where the fix goes.
-fn describe_port(transport: Transport) -> String {
-    format!(
-        "no rule for this host permits {transport} — a rule covers HTTPS on 443 unless its \
-         https_ports / http_ports say otherwise"
-    )
-}
-
 impl ForwardState {
-    /// Does *anything* this deployment enforces mention this host? Decided at
-    /// `CONNECT`, before a request (and so before its ticket) exists — see
-    /// [`PolicyStore::covers_host_any`].
-    fn intercepts(&self, host: &str) -> bool {
+    /// What to do with this destination, decided before a request (and so
+    /// before its ticket) exists: from the file's rules, or from the union of
+    /// every configured agent's policy. The decision is the core's
+    /// [`decide_host`]; `authorize` then applies the specific agent's rules per
+    /// request and can still refuse.
+    fn host_decision(&self, host: &str, transport: Option<Transport>) -> HostDecision {
+        let unmatched = self.fwd().unmatched;
         match (self.fwd().rules.as_ref(), self.policy.as_ref()) {
-            (Some(rules), _) => rules.covers_host(host),
-            (None, Some(policy)) => policy.covers_host_any(host),
-            (None, None) => false,
-        }
-    }
-
-    /// Does any rule for this (ruled) host cover this scheme and port? Like
-    /// [`Self::intercepts`], decided from the union of every configured agent,
-    /// because a `CONNECT` carries no ticket; `authorize` then applies the
-    /// specific agent's rules per request and can still refuse.
-    fn permits_transport(&self, host: &str, transport: Transport) -> bool {
-        match (self.fwd().rules.as_ref(), self.policy.as_ref()) {
-            (Some(rules), _) => rules.permits_transport(host, transport),
-            (None, Some(policy)) => policy.permits_transport_any(host, transport),
-            (None, None) => false,
+            (Some(rules), _) => decide_host(&[rules], host, transport, unmatched),
+            (None, Some(policy)) => {
+                let snapshots = policy.snapshots();
+                let sets: Vec<&RuleSet> = snapshots.iter().map(|s| &s.rules).collect();
+                decide_host(&sets, host, transport, unmatched)
+            }
+            (None, None) => decide_host(&[], host, transport, unmatched),
         }
     }
 
@@ -236,13 +226,12 @@ impl ForwardState {
             (None, None) => return Err(ForwardReject::NoPolicy("no policy is loaded".into())),
         };
 
-        let rule = match rules.find(host, Some(transport), method.as_str(), path) {
-            Some((index, rule)) => {
+        let rule = match authorize(rules, host, Some(transport), method.as_str(), path) {
+            Ok((index, rule)) => {
                 tracing::Span::current().record(seekrit_telemetry::attr::POLICY_RULE, index as i64);
                 rule
             }
-            None => {
-                let verdict = rules.evaluate(host, Some(transport), method.as_str(), path);
+            Err(verdict) => {
                 self.note(
                     host,
                     method.as_str(),
@@ -359,8 +348,8 @@ fn handle_connect(req: Request<Incoming>, state: ForwardState) -> Response<Body>
         return text(StatusCode::FORBIDDEN, &e.to_string());
     }
 
-    let is_ruled = state.intercepts(&host);
-    if is_ruled {
+    let transport = Transport::https(port);
+    match state.host_decision(&host, Some(transport)) {
         // A ruled host is ruled on the ports its rules name, not on every port
         // that answers to the name: `api.example.com:8443` is a different
         // service from `:443`, often an admin one. Refused here, with a reason,
@@ -368,33 +357,28 @@ fn handle_connect(req: Request<Incoming>, state: ForwardState) -> Response<Body>
         // fail the handshake, and one that does would be refused per request
         // anyway. Never blind-tunnelled either: the host has rules, and a tunnel
         // past them would make the port the way around every one.
-        let transport = Transport::https(port);
-        if !state.permits_transport(&host, transport) {
+        HostDecision::PortNotAllowed => {
             state.note(&host, "CONNECT", Decision::PortNotAllowed.reason(), None);
-            return ForwardReject::Port(transport).into_response(&state);
+            ForwardReject::Port(transport).into_response(&state)
         }
-        // MITM: on upgrade, terminate TLS with a minted cert and serve.
-        let st = state.clone();
-        let host_c = host.clone();
-        tokio::spawn(async move {
-            match hyper::upgrade::on(req).await {
-                Ok(upgraded) => {
-                    if let Err(e) = mitm_serve(upgraded, host_c, port, st).await {
-                        debug!("mitm connection ended: {e}");
+        HostDecision::Intercept => {
+            // MITM: on upgrade, terminate TLS with a minted cert and serve.
+            let st = state.clone();
+            let host_c = host.clone();
+            tokio::spawn(async move {
+                match hyper::upgrade::on(req).await {
+                    Ok(upgraded) => {
+                        if let Err(e) = mitm_serve(upgraded, host_c, port, st).await {
+                            debug!("mitm connection ended: {e}");
+                        }
                     }
+                    Err(e) => debug!("CONNECT upgrade failed: {e}"),
                 }
-                Err(e) => debug!("CONNECT upgrade failed: {e}"),
-            }
-        });
-        return established();
-    }
-
-    match state.fwd().unmatched {
-        UnmatchedPolicy::Deny => text(
-            StatusCode::FORBIDDEN,
-            &format!("host {host:?} has no rule and unmatched_host_policy = deny"),
-        ),
-        UnmatchedPolicy::Tunnel => {
+            });
+            established()
+        }
+        HostDecision::Deny => text(StatusCode::FORBIDDEN, &describe_unmatched(&host)),
+        HostDecision::Tunnel => {
             // Blind-tunnel: never decrypt, just splice bytes to the real host.
             // Never decrypted is not never checked — an unruled host is exactly
             // where an agent would point a tunnel at something internal.
@@ -555,26 +539,28 @@ async fn handle_absolute_http(req: Request<Incoming>, state: ForwardState) -> Re
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    // Decide policy for this host. `gate = None` means blind pass-through.
-    let gate: Option<Gate> = if state.intercepts(&host) {
-        let path = pq.split('?').next().unwrap_or("/");
-        match state
-            .authorize(&host, transport, &parts.method, path, &parts.headers)
-            .await
-        {
-            Ok(gate) => Some(gate),
-            Err(rej) => return rej.into_response(&state),
-        }
-    } else {
-        match state.fwd().unmatched {
-            UnmatchedPolicy::Deny => {
-                return text(
-                    StatusCode::FORBIDDEN,
-                    &format!("host {host:?} has no rule and unmatched_host_policy = deny"),
-                )
+    // Decide policy for this host. `gate = None` means blind pass-through. The
+    // port question is left to `authorize` (transport `None` here), which asks
+    // it with the method and path in hand and names the refusal the same way.
+    let gate: Option<Gate> = match state.host_decision(&host, None) {
+        HostDecision::Intercept => {
+            let path = pq.split('?').next().unwrap_or("/");
+            match state
+                .authorize(&host, transport, &parts.method, path, &parts.headers)
+                .await
+            {
+                Ok(gate) => Some(gate),
+                Err(rej) => return rej.into_response(&state),
             }
-            UnmatchedPolicy::Tunnel => None,
         }
+        // Unreachable with no transport to check; refused, should that change.
+        HostDecision::PortNotAllowed => {
+            return ForwardReject::Port(transport).into_response(&state)
+        }
+        HostDecision::Deny => {
+            return text(StatusCode::FORBIDDEN, &describe_unmatched(&host));
+        }
+        HostDecision::Tunnel => None,
     };
 
     let body_bytes = match read_limited(body, state.config.max_body).await {
@@ -816,18 +802,9 @@ async fn inject_and_forward(
 }
 
 /// Build a lookup closure over the request's gate + the secret store
-/// (default-deny).
+/// (default-deny; see [`Gate::lookup`]).
 fn mk_lookup<'a>(gate: &'a Gate, store: &'a SecretStore) -> impl Fn(&str) -> Lookup + 'a {
-    move |name: &str| {
-        if !gate.permits(name) {
-            Lookup::Denied
-        } else {
-            match store.get(name) {
-                Some(v) => Lookup::Value(v.to_string()),
-                None => Lookup::Unknown,
-            }
-        }
-    }
+    move |name: &str| gate.lookup(name, |n| store.get(n))
 }
 
 /// Stream a reqwest response back to the client (minus framing headers), scrubbed

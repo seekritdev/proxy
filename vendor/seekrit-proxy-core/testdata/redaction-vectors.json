@@ -1,0 +1,165 @@
+{
+  "note": "Response-redaction vectors for seekrit-proxy-core. Hand-written: each case is a property of the scanner, not a sample of its output. `secrets` is the store; `injected` the names this request substituted; `config` overrides the defaults (scan injected, placeholder \"[redacted by seekrit]\", min_length 8, percent and json forms on). A `chunks` case is a streamed body: `emitted` is what each push returns, then what finish returns, and `hits` the total. A `header` case is one response header value through scrub_header_value: `header_result` is unchanged | replaced | dropped. `active: false` means no redactor is built at all (nothing to scan for), so the body passes through untouched. Read in place by crates/seekrit-proxy-core/tests/redaction_vectors.rs and packages/proxy-wasm.",
+  "cases": [
+    {
+      "name": "an exact echo in one chunk",
+      "secrets": { "STRIPE_KEY": "sk_live_51HxQ2abcdef" },
+      "injected": ["STRIPE_KEY"],
+      "chunks": ["{\"error\":\"Invalid API Key provided: sk_live_51HxQ2abcdef\"}"],
+      "emitted": ["{\"error\":\"Invalid API Key provided: [redacted by seekrit]\"}", ""],
+      "hits": 1,
+      "names": ["STRIPE_KEY"]
+    },
+    {
+      "name": "a secret split across two body chunks",
+      "secrets": { "STRIPE_KEY": "sk_live_51HxQ2abcdef" },
+      "injected": ["STRIPE_KEY"],
+      "chunks": ["data: key=sk_live_51H", "xQ2abcdef done\n\n"],
+      "emitted": ["data: key=", "[redacted by seekrit] done\n\n", ""],
+      "hits": 1,
+      "names": ["STRIPE_KEY"]
+    },
+    {
+      "name": "a secret split across three chunks, one of them entirely held",
+      "secrets": { "TOKEN": "ghp_0123456789abcdef" },
+      "injected": ["TOKEN"],
+      "chunks": ["a ghp_01", "23456", "789abcdef z"],
+      "emitted": ["a ", "", "[redacted by seekrit] z", ""],
+      "hits": 1,
+      "names": ["TOKEN"]
+    },
+    {
+      "name": "ordinary text is never held back (an idle SSE stream is not stranded)",
+      "secrets": { "TOKEN": "ghp_0123456789abcdef" },
+      "injected": ["TOKEN"],
+      "chunks": ["data: hello world\n\n", "data: second\n\n"],
+      "emitted": ["data: hello world\n\n", "data: second\n\n", ""],
+      "hits": 0,
+      "names": ["TOKEN"]
+    },
+    {
+      "name": "a prefix that never completes is released verbatim at the end",
+      "secrets": { "TOKEN": "ghp_0123456789abcdef" },
+      "injected": ["TOKEN"],
+      "chunks": ["tail ghp_0123"],
+      "emitted": ["tail ", "ghp_0123"],
+      "hits": 0,
+      "names": ["TOKEN"]
+    },
+    {
+      "name": "percent-encoded, upper-case hex",
+      "secrets": { "K": "sk/live+abc=123" },
+      "injected": ["K"],
+      "chunks": ["https://x.test/cb?token=sk%2Flive%2Babc%3D123"],
+      "emitted": ["https://x.test/cb?token=[redacted by seekrit]", ""],
+      "hits": 1,
+      "names": ["K"]
+    },
+    {
+      "name": "percent-encoded, lower-case hex",
+      "secrets": { "K": "sk/live/abc/123" },
+      "injected": ["K"],
+      "chunks": ["token=sk%2flive%2fabc%2f123&x=1"],
+      "emitted": ["token=[redacted by seekrit]&x=1", ""],
+      "hits": 1,
+      "names": ["K"]
+    },
+    {
+      "name": "the JSON-string-escaped form",
+      "secrets": { "K": "sk-live-\"quoted\"-abc" },
+      "injected": ["K"],
+      "chunks": ["{\"error\":\"bad key: sk-live-\\\"quoted\\\"-abc\"}"],
+      "emitted": ["{\"error\":\"bad key: [redacted by seekrit]\"}", ""],
+      "hits": 1,
+      "names": ["K"]
+    },
+    {
+      "name": "every occurrence is replaced",
+      "secrets": { "K": "sk-live-abc123def456" },
+      "injected": ["K"],
+      "chunks": ["sk-live-abc123def456 and again sk-live-abc123def456"],
+      "emitted": ["[redacted by seekrit] and again [redacted by seekrit]", ""],
+      "hits": 2,
+      "names": ["K"]
+    },
+    {
+      "name": "the longest needle wins",
+      "secrets": { "SHORT": "sk-live-abc", "LONG": "sk-live-abcdef123" },
+      "injected": ["SHORT", "LONG"],
+      "chunks": ["x sk-live-abcdef123 y"],
+      "emitted": ["x [redacted by seekrit] y", ""],
+      "hits": 1,
+      "names": ["LONG", "SHORT"]
+    },
+    {
+      "name": "a value shorter than min_length is never scanned for",
+      "secrets": { "PORT": "8080" },
+      "injected": ["PORT"],
+      "chunks": ["listening on 8080"],
+      "active": false
+    },
+    {
+      "name": "scan = injected ignores a credential this request did not send",
+      "secrets": { "SENT": "sent-value-0001", "OTHER": "other-value-0002" },
+      "injected": ["SENT"],
+      "chunks": ["other-value-0002 sent-value-0001"],
+      "emitted": ["other-value-0002 [redacted by seekrit]", ""],
+      "hits": 1,
+      "names": ["SENT"]
+    },
+    {
+      "name": "scan = all catches it",
+      "config": { "scan": "all" },
+      "secrets": { "SENT": "sent-value-0001", "OTHER": "other-value-0002" },
+      "injected": ["SENT"],
+      "chunks": ["other-value-0002 sent-value-0001"],
+      "emitted": ["[redacted by seekrit] [redacted by seekrit]", ""],
+      "hits": 2,
+      "names": ["OTHER", "SENT"]
+    },
+    {
+      "name": "nothing injected and scan = injected: no redactor",
+      "secrets": { "K": "sk-live-abc123def456" },
+      "injected": [],
+      "chunks": ["sk-live-abc123def456"],
+      "active": false
+    },
+    {
+      "name": "a custom placeholder and encodings switched off",
+      "config": { "placeholder": "***", "percent": false, "json": false },
+      "secrets": { "K": "sk/live+abc=123" },
+      "injected": ["K"],
+      "chunks": ["raw sk/live+abc=123 enc sk%2Flive%2Babc%3D123"],
+      "emitted": ["raw *** enc sk%2Flive%2Babc%3D123", ""],
+      "hits": 1,
+      "names": ["K"]
+    },
+    {
+      "name": "a Location header carrying the token back",
+      "secrets": { "K": "sk-live-abc123def456" },
+      "injected": ["K"],
+      "header": "https://app.test/callback?token=sk-live-abc123def456",
+      "header_result": "replaced",
+      "expected": "https://app.test/callback?token=[redacted by seekrit]",
+      "hits": 1
+    },
+    {
+      "name": "a header with no echo is left exactly as it arrived",
+      "secrets": { "K": "sk-live-abc123def456" },
+      "injected": ["K"],
+      "header": "text/event-stream; charset=utf-8",
+      "header_result": "unchanged",
+      "expected": "text/event-stream; charset=utf-8",
+      "hits": 0
+    },
+    {
+      "name": "a replacement that is not a legal header value drops the header",
+      "config": { "placeholder": "line\nbreak" },
+      "secrets": { "K": "sk-live-abc123def456" },
+      "injected": ["K"],
+      "header": "Bearer sk-live-abc123def456",
+      "header_result": "dropped",
+      "hits": 1
+    }
+  ]
+}

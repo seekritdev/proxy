@@ -36,7 +36,8 @@
 # fans out ~16 of these builds at once.
 FROM mirror.gcr.io/library/rust:1.97-alpine AS build
 
-# musl-dev + a C toolchain: needed to build `ring` (rustls'/rcgen's crypto backend).
+# musl-dev + a C toolchain: needed to build `ring` (rustls' crypto backend; leaf
+# minting is RustCrypto since seekrit-proxy-core, so rcgen no longer needs it).
 RUN apk add --no-cache musl-dev gcc make
 
 WORKDIR /build

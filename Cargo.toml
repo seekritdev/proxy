@@ -29,6 +29,11 @@ otel = ["seekrit-telemetry/otel"]
 # Shared, transport-free zero-knowledge core (token key, DEK unwrap, decrypt).
 seekrit-core = { path = "vendor/seekrit-core" }
 
+# The decision core: substitution, redaction, the injection gate, host/port
+# decisions, and (`mint`) CA + leaf minting. The same code the hosted proxy runs
+# as WebAssembly, so the two cannot drift. No I/O of its own.
+seekrit-proxy-core = { path = "vendor/seekrit-proxy-core", features = ["mint"] }
+
 # Shared OpenTelemetry wiring (OTLP/HTTP traces, metrics, logs) + the tracing
 # subscriber. Inert until an OTEL_EXPORTER_OTLP_* endpoint is configured.
 seekrit-telemetry = { path = "vendor/seekrit-telemetry", default-features = false }
@@ -43,7 +48,7 @@ seekrit-cache = { path = "vendor/seekrit-cache" }
 arc-swap = "1"
 
 # CSPRNG for session-ticket minting (src/tickets.rs). Pure, tiny, and the same
-# OS source rustls/rcgen already draw from.
+# OS source rustls and the CA minting already draw from.
 getrandom = "0.4"
 
 # Async HTTP server (data plane) + client (upstream + startup resolve).
@@ -67,8 +72,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 
 # Forward-proxy (HTTPS_PROXY / CONNECT) data plane: low-level hyper to hijack
-# CONNECT and serve HTTP over the MITM'd TLS stream, rustls to terminate it, and
-# rcgen to mint per-host leaf certs from a local CA.
+# CONNECT and serve HTTP over the MITM'd TLS stream, and rustls to terminate it
+# with the per-host leaves seekrit-proxy-core mints.
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body-util = "0.1"
@@ -76,7 +81,6 @@ futures-util = "0.3"
 bytes = "1"
 rustls = { version = "0.23.48", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rcgen = "0.14"
 # X25519MLKEM768 on both TLS legs (src/tls.rs). rustls ships the hybrid only for
 # aws-lc-rs (a C/CMake build in every release target), so the ML-KEM half is
 # RustCrypto's — the same crate `seekrit-core`'s HPKE already links. `hazmat`
@@ -104,6 +108,10 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
+# The CA's on-disk key used to be written by rcgen's `ring` backend; minting is
+# now seekrit-proxy-core's RustCrypto signer. src/ca.rs's tests write a CA the old
+# way and prove it still loads and still issues leaves that chain to it.
+rcgen = "0.14"
 # Span-capture harness for the zero-knowledge leak test (tests/telemetry.rs).
 seekrit-telemetry = { path = "vendor/seekrit-telemetry", features = ["testing"] }
 # Tests exercise the proxy over real HTTP; `json` decodes the mock upstream's
