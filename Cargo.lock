@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "seekrit-proxy"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "arc-swap",
  "axum",
