@@ -95,7 +95,7 @@ webpki-roots = "1"
 # Config (TOML) + resolve response deserialization.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 
 # Peer attestation on the control listener: the calling binary is hashed, and
 # macOS needs libproc to resolve a pid to its executable (Linux reads /proc).
