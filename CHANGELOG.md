@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.2](https://github.com/mileszim/seekrit/compare/proxy-v0.19.1...proxy-v0.19.2) (2026-12-09)
+
+
+### Dependencies
+
+* **deps:** bump toml from 0.8.23 to 1.2.3+spec-1.1.0 in /apps/proxy ([#757](https://github.com/mileszim/seekrit/issues/757)) ([076c785](https://github.com/mileszim/seekrit/commit/076c7854145351d7705ac2740090c6fe538aafc3))
+
 ## [0.19.1](https://github.com/mileszim/seekrit/compare/proxy-v0.19.0...proxy-v0.19.1) (2026-12-08)
 
 
