@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.4](https://github.com/mileszim/seekrit/compare/proxy-v0.19.3...proxy-v0.19.4) (2026-12-16)
+
+
+### Dependencies
+
+* **deps:** bump hyper-util ([#823](https://github.com/mileszim/seekrit/issues/823)) ([72afc0e](https://github.com/mileszim/seekrit/commit/72afc0e8dbdea3aeef9f1d7d3293cf3c61c9617c))
+* **deps:** bump the docker-base-images group across 6 directories with 1 update ([#813](https://github.com/mileszim/seekrit/issues/813)) ([4c3f54e](https://github.com/mileszim/seekrit/commit/4c3f54eb3d8ac26933919ffbe7ecba45097e9d6a))
+
 ## [0.19.3](https://github.com/mileszim/seekrit/compare/proxy-v0.19.2...proxy-v0.19.3) (2026-12-14)
 
 
