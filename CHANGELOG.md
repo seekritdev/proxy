@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.5](https://github.com/mileszim/seekrit/compare/proxy-v0.19.4...proxy-v0.19.5) (2026-12-18)
+
+
+### Dependencies
+
+* **deps:** bump the rust group across 6 directories with 5 updates ([#850](https://github.com/mileszim/seekrit/issues/850)) ([80fba7c](https://github.com/mileszim/seekrit/commit/80fba7c03fb9db5fbbdf0ff0de4f16368895519d))
+
 ## [0.19.4](https://github.com/mileszim/seekrit/compare/proxy-v0.19.3...proxy-v0.19.4) (2026-12-16)
 
 
